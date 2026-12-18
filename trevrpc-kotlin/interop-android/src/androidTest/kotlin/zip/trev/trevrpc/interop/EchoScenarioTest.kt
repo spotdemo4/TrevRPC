@@ -21,6 +21,7 @@ import trevrpc.interop.v1.ClosedLevel
 import trevrpc.interop.v1.Compressed.PlainMessage
 import trevrpc.interop.v1.CompressedEchoClient
 import trevrpc.interop.v1.DroppableEchoClient
+import trevrpc.interop.v1.EarlyDataEchoClient
 import trevrpc.interop.v1.EchoClient
 import trevrpc.interop.v1.EditionsEchoClient
 import trevrpc.interop.v1.EditionsPoint
@@ -88,6 +89,7 @@ class EchoScenarioTest(
                         channel,
                         DroppableEchoClient(channel, options),
                         EditionsEchoClient(channel, options),
+                        EarlyDataEchoClient(channel, options),
                     ),
                 )
             }
@@ -194,6 +196,7 @@ private data class Clients(
     val channel: CronetChannel,
     val droppable: DroppableEchoClient,
     val editions: EditionsEchoClient,
+    val earlyData: EarlyDataEchoClient,
 )
 
 /** The i-th message of the compressed scenarios: like the documents the interop dictionary was trained on. */
@@ -461,6 +464,16 @@ private val SCENARIOS: Map<String, suspend (Clients) -> Unit> =
                 // This client never compresses unary requests; the server may compress its response.
                 expectCounter(response.trailers, "interop-plain-compressed-received", "0")
             }
+        },
+        // The call goes out on the scenarios' channel, after its handshake: Cronet manages its own
+        // TLS state and this client never sends 0-RTT early data (see the TLS Resumption and 0-RTT
+        // section of wiki/Connection-Lifecycle.md), so the server must report that it did not run
+        // from it. Like the other runtimes' scenario, it runs last.
+        "early-data" to { clients ->
+            val response = ResponseMetadata()
+            expectEcho(clients.earlyData.unary(request("late")) { response.capture(this) }, "late", 0)
+            val expected = Metadata.of("interop-early-data" to "0".encodeToByteArray())
+            expect(response.trailers == expected) { "expected trailing metadata {interop-early-data: 0}, got ${response.trailers}" }
         },
     )
 

@@ -136,8 +136,10 @@ type wireRequest struct {
 	// priorityUpdates says a server-streaming call holds its request side
 	// open for priority updates; see WithPriorityUpdates.
 	priorityUpdates bool
-	// earlyData says the client may send the call as 0-RTT early data; see
-	// WithEarlyData.
+	// earlyData says, on the client, that it may send the call as 0-RTT early
+	// data (see WithEarlyData), and on the server, that the call runs from
+	// early data, before the handshake of its connection completed (see
+	// HandlerContext.EarlyData).
 	earlyData bool
 	// plainRequests counts the request messages that arrived compressed
 	// without a dictionary, on the server.

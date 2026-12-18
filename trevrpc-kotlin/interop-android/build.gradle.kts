@@ -192,7 +192,7 @@ val rulesPlugin =
 
 /**
  * The Echo, UnreliableEcho, DroppableEcho, CompressedEcho, ValidatedEcho, EditionsEcho (an edition
- * 2024 schema) and ValidationBench clients, from the shared interop schemas, which are the single
+ * 2024 schema), EarlyDataEcho and ValidationBench clients, from the shared interop schemas, which are the single
  * source of truth for every runtime, and the compiled rules of their requests. The messages are
  * generated for protobuf-javalite, the runtime Android apps use. Lite code does not refer to the files a schema imports only for their options, so
  * neither `trevrpc/options.proto`, which `unreliable.proto` and `compressed.proto` import from its own
@@ -204,7 +204,15 @@ val generateInteropClient =
         schemaRoot.set(rootProject.layout.projectDirectory.dir("../interop/proto"))
         importRoots.from(rootProject.layout.projectDirectory.dir("../proto"))
         schemas.set(
-            listOf("interop.proto", "unreliable.proto", "compressed.proto", "validated.proto", "validation_bench.proto", "editions.proto"),
+            listOf(
+                "interop.proto",
+                "unreliable.proto",
+                "compressed.proto",
+                "validated.proto",
+                "validation_bench.proto",
+                "editions.proto",
+                "early_data.proto",
+            ),
         )
         lite.set(true)
         validationRulesPlugin.from(rulesPlugin)

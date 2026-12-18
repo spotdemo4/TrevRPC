@@ -13,6 +13,13 @@ QMux over TLS, or QUIC with a QMux fallback, and prints `ok <name>`, `fail <name
 -define(UNRELIABLE_ECHO, trevrpc_interop_v1_unreliable_echo).
 -define(DROPPABLE_ECHO, trevrpc_interop_v1_droppable_echo).
 -define(VALIDATED_ECHO, trevrpc_interop_v1_validated_echo).
+-define(EARLY_DATA_ECHO, trevrpc_interop_v1_early_data_echo).
+-define(EARLY_DATA, <<"interop-early-data">>).
+%% How long the early-data scenario waits for the session ticket of its first
+%% connection, and for its channel to resume the session, and how often it
+%% looks, in milliseconds.
+-define(EARLY_WAIT, 5000).
+-define(EARLY_POLL, 10).
 %% The unreliable scenario's small requests, and the size of the one that
 %% cannot be a datagram.
 -define(UNRELIABLE_REQUESTS, 50).
@@ -75,7 +82,8 @@ scenarios() ->
         {<<"transport">>, fun reported_transport/1},
         {<<"priority">>, fun reported_priority/1},
         {<<"priority-update">>, fun priority_update/1},
-        {<<"editions">>, {unsupported, ?EDITIONS_UNSUPPORTED}}
+        {<<"editions">>, {unsupported, ?EDITIONS_UNSUPPORTED}},
+        {<<"early-data">>, {with_flags, fun early_data/2}}
     ].
 
 -doc "Runs the client and returns its exit status.".
@@ -91,7 +99,7 @@ run(Flags) ->
                 case Expected =:= any orelse Connected =:= Expected of
                     true ->
                         Connect = fun(Opts) -> connect(Flags, Transport, Opts) end,
-                        run_scenarios(Channel, Connect, Selected);
+                        run_scenarios(Channel, Connect, Flags, Selected);
                     false ->
                         io:format(
                             standard_error, "client: connected over ~s, expected ~s~n", [
@@ -201,8 +209,9 @@ host_port(Addr) ->
     {Parsed, list_to_integer(Port)}.
 
 %% A scenario runs on the channel, or, for `{new_channel, Fun}`, connects
-%% channels of its own with `Connect`.
-run_scenarios(Channel, Connect, Selected) ->
+%% channels of its own with `Connect`, or, for `{with_flags, Fun}`, runs on
+%% the channel with the command line's flags too.
+run_scenarios(Channel, Connect, Flags, Selected) ->
     lists:foldl(
         fun({Name, Scenario}, Passed) ->
             Line =
@@ -210,6 +219,7 @@ run_scenarios(Channel, Connect, Selected) ->
                     {false, _} -> {skip, <<"not in --scenarios">>};
                     {true, {unsupported, Why}} -> {skip, Why};
                     {true, {new_channel, Fun}} -> run_scenario(Fun, Connect);
+                    {true, {with_flags, Fun}} -> run_scenario(fun(C) -> Fun(C, Flags) end, Channel);
                     {true, Fun} -> run_scenario(Fun, Channel)
                 end,
             report(Name, Line),
@@ -910,6 +920,92 @@ validation(Channel) ->
     else
         Error -> describe(Error)
     end.
+
+%% EarlyDataEcho.Unary says in its trailing metadata whether the call ran from
+%% 0-RTT early data. Without --early-addr, the call goes on the scenarios'
+%% channel, which sends none. With it, a channel of its own dials that
+%% address, the relay's, with early data: its first call goes after a full
+%% handshake, then its connection is closed, so that the channel resumes the
+%% session with the ticket it kept, and the relay's delay of the server's
+%% flight leaves the second call, which goes at once, no choice but to go as
+%% early data. The channel keeps the ticket itself, which stands in for the
+%% session cache the contract names.
+early_data(_Channel, #{"early-addr" := EarlyAddr} = Flags) ->
+    case connect(Flags#{"addr" => EarlyAddr}, quic, #{early_data => true}) of
+        {ok, Early} ->
+            try
+                maybe
+                    ok ?= early_prime(Early),
+                    early_resumed(Early)
+                end
+            after
+                trevrpc_channel:close(Early)
+            end;
+        Error ->
+            {error, prefixed(<<"first connection: ">>, describe(Error))}
+    end;
+early_data(Channel, #{}) ->
+    early_call(Channel, <<"late">>, <<"0">>).
+
+%% The first connection: a full handshake, so nothing runs early, and a wait
+%% for the session ticket that follows it.
+early_prime(Early) ->
+    maybe
+        ok ?= early_call(Early, <<"prime">>, <<"0">>),
+        ok ?= await_early(Early, ticket)
+    else
+        {error, Reason} -> {error, prefixed(<<"first connection: ">>, {error, Reason})}
+    end.
+
+%% Closes the channel's connection, which it replaces by one that resumes the
+%% session, waits until that one takes early calls, and makes one.
+early_resumed(Early) ->
+    maybe
+        #{transport := {quic, Connection}} ?= trevrpc_channel:early_state(Early),
+        ok ?= quic:close(Connection, normal),
+        ok ?= await_early(Early, early),
+        ok ?= early_call(Early, <<"early">>, <<"1">>)
+    else
+        {error, Reason} -> {error, prefixed(<<"resumed connection: ">>, {error, Reason})};
+        Other -> {error, prefixed(<<"resumed connection: ">>, describe(Other))}
+    end.
+
+%% Waits for the channel's `early_state/1` to say `Key`.
+await_early(Early, Key) ->
+    await_early(Early, Key, erlang:monotonic_time(millisecond) + ?EARLY_WAIT).
+
+await_early(Early, Key, Deadline) ->
+    case trevrpc_channel:early_state(Early) of
+        #{Key := true} ->
+            ok;
+        #{} ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    {error,
+                        iolist_to_binary(
+                            io_lib:format("no ~s within ~b ms", [Key, ?EARLY_WAIT])
+                        )};
+                false ->
+                    timer:sleep(?EARLY_POLL),
+                    await_early(Early, Key, Deadline)
+            end
+    end.
+
+%% EarlyDataEcho.Unary with `Message`: its echo, and the trailing metadata
+%% {interop-early-data: Early} alone.
+early_call(Channel, Message, Early) ->
+    case ?EARLY_DATA_ECHO:unary(Channel, #{message => Message}, opts()) of
+        {ok, Response, #{trailers := Trailers}} ->
+            maybe
+                ok ?= expect_response(Response, Message, 0),
+                expect(#{?EARLY_DATA => Early}, Trailers, "trailing metadata")
+            end;
+        Other ->
+            describe(Other)
+    end.
+
+prefixed(Prefix, {error, Reason}) when is_binary(Reason) ->
+    {error, <<Prefix/binary, Reason/binary>>}.
 
 %% The server reports the transport it served a call over in the trailing
 %% metadata, which is the one the channel connected over.

@@ -22,11 +22,11 @@ var update = flag.Bool("update", false, "rewrite the generated files from intero
 // protoFiles are the sources of the bindings, in interop/proto, and
 // generatedFiles what they generate.
 var (
-	protoFiles     = []string{"interop.proto", "unreliable.proto", "compressed.proto", "validated.proto", "validation_bench.proto", "live_bench.proto", "editions.proto"}
+	protoFiles     = []string{"interop.proto", "unreliable.proto", "compressed.proto", "validated.proto", "validation_bench.proto", "live_bench.proto", "editions.proto", "early_data.proto"}
 	generatedFiles = []string{
 		"interop.pb.go", "interop.trevrpc.go", "unreliable.pb.go", "unreliable.trevrpc.go", "compressed.pb.go", "compressed.trevrpc.go",
 		"validated.pb.go", "validated.trevrpc.go", "validation_bench.pb.go", "validation_bench.trevrpc.go", "live_bench.pb.go", "live_bench.trevrpc.go",
-		"editions.pb.go", "editions.trevrpc.go",
+		"editions.pb.go", "editions.trevrpc.go", "early_data.pb.go", "early_data.trevrpc.go",
 	}
 )
 
@@ -45,7 +45,7 @@ func modernized(generated []byte) []byte {
 var protocVersionLine = regexp.MustCompile(`(?m)^// \tprotoc +v.*\n`)
 
 // TestGeneratedCodeMatchesProto regenerates the Echo, UnreliableEcho,
-// CompressedEcho, ValidatedEcho, ValidationBench, LiveBench and EditionsEcho bindings from the shared interop/proto files with protoc-gen-go and this
+// CompressedEcho, ValidatedEcho, ValidationBench, LiveBench, EditionsEcho and EarlyDataEcho bindings from the shared interop/proto files with protoc-gen-go and this
 // repository's protoc-gen-trevrpc-go, and fails when the committed files have
 // drifted. Run `go test ./interoppb -update` to rewrite
 // them.

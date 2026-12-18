@@ -19,7 +19,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
@@ -279,13 +278,28 @@ def failure_summary(failures: list[Failure]) -> str:
 
 @dataclass(frozen=True)
 class ScenarioExemption:
-    """A scenario that one runtime may skip, as a server or as a client, without `--may-skip`,
-    because it cannot run it yet. It exempts nothing else: any other skip, and the same skip by
-    another runtime, still fails the run. Runs report every exempt skip, so none passes silently."""
+    """A scenario that one runtime may skip without `--may-skip`, because it cannot run it yet: as
+    a server, as a client, or as either when `role` is None. It exempts nothing else: any other
+    skip, and the same skip by another runtime or in the other role, still fails the run. Runs
+    report every exempt skip, so none passes silently."""
 
     runtime: str
     scenario: str
     reason: str
+    role: str | None = None
+
+    @property
+    def who(self) -> str:
+        """The runtime the exemption covers, and in which role, such as `erlang servers`."""
+        return f"{self.runtime} {self.role}s" if self.role is not None else self.runtime
+
+    def covers(self, client: str | None, server: str | None) -> bool:
+        """Whether the exemption covers a cell with this client and server."""
+        if self.role == "client":
+            return client == self.runtime
+        if self.role == "server":
+            return server == self.runtime
+        return self.runtime in (client, server)
 
 
 # The scenarios runtimes may skip. Delete an entry once its runtime runs the scenario, and the
@@ -298,14 +312,26 @@ SCENARIO_EXEMPTIONS = (
         "EditionsEcho: its server leaves the scenario out of its readiness line and its client "
         "skips it (#1111)",
     ),
+    ScenarioExemption(
+        "erlang",
+        "early-data",
+        "erlang_quic 3.4.0 servers drop a 0-RTT datagram that arrives right behind the "
+        "connection's Initial, so an early call can reach the server only after the handshake: "
+        "the Erlang server leaves the scenario out of its readiness line until a release fixes "
+        "it (#1181), which also skips its QMux, fallback and browser cells, where the call "
+        "would report no early data and pass; the Erlang client runs it",
+        role="server",
+    ),
 )
 
 
-def scenario_exemption(runtimes: Iterable[str], scenario: str) -> ScenarioExemption | None:
-    """The exemption that lets one of `runtimes`, the runtimes of a cell or a run, skip SCENARIO."""
-    runtimes = tuple(runtimes)
+def scenario_exemption(
+    scenario: str, client: str | None = None, server: str | None = None
+) -> ScenarioExemption | None:
+    """The exemption that lets a cell with this client and server, either of which may be
+    unknown, skip SCENARIO."""
     for exemption in SCENARIO_EXEMPTIONS:
-        if exemption.scenario == scenario and exemption.runtime in runtimes:
+        if exemption.scenario == scenario and exemption.covers(client, server):
             return exemption
     return None
 

@@ -492,8 +492,7 @@ class Outcomes:
     server_runtime: str | None = None
 
     def _exemption(self, name: str) -> ScenarioExemption | None:
-        runtimes = () if self.server_runtime is None else (self.server_runtime,)
-        return scenario_exemption(runtimes, name)
+        return scenario_exemption(name, server=self.server_runtime)
 
     def _allowed_skip(self, name: str) -> bool:
         return name in self.skipped and self.listed is not None and name not in self.listed
@@ -540,7 +539,7 @@ class Outcomes:
             return f"ok {name}"
         if self._allowed_skip(name):
             if (exemption := self._exemption(name)) is not None:
-                return f"skip {name}: {reason} (exempt: {exemption.runtime} may skip {name})"
+                return f"skip {name}: {reason} (exempt: {exemption.who} may skip {name})"
             return f"skip {name}: {reason}"
         if name in self.skipped:
             return f"fail {name}: skipped, but the server supports it ({reason})"

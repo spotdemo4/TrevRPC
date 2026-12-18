@@ -21,10 +21,21 @@ const (
 )
 
 // earlyServer is a listener with a route that takes early data and one that does not,
-// which count the calls they run.
+// which count the calls they run, and those of them that ran from early data
+// (HandlerContext.EarlyData).
 type earlyServer struct {
-	listener     *Listener
-	safe, unsafe atomic.Int32
+	listener               *Listener
+	safe, unsafe           atomic.Int32
+	safeEarly, unsafeEarly atomic.Int32
+}
+
+// countCall counts a call that runs with ctx in calls, and in early when it
+// runs from early data.
+func countCall(ctx context.Context, calls, early *atomic.Int32) {
+	calls.Add(1)
+	if info, ok := HandlerContextFromContext(ctx); ok && info.EarlyData {
+		early.Add(1)
+	}
 }
 
 // startEarlyServer starts a listener whose session tickets are encrypted with
@@ -34,12 +45,12 @@ func startEarlyServer(t *testing.T, pki testPKI, key [32]byte, earlyData bool) *
 	t.Helper()
 	s := &earlyServer{}
 	server := NewServer()
-	RegisterUnary(server, earlySafeMethod, newTestMessage, func(_ context.Context, request *testMessage) (*testMessage, error) {
-		s.safe.Add(1)
+	RegisterUnary(server, earlySafeMethod, newTestMessage, func(ctx context.Context, request *testMessage) (*testMessage, error) {
+		countCall(ctx, &s.safe, &s.safeEarly)
 		return &testMessage{Value: request.Value}, nil
 	}, RouteEarlyData())
-	RegisterUnary(server, earlyUnsafeMethod, newTestMessage, func(_ context.Context, request *testMessage) (*testMessage, error) {
-		s.unsafe.Add(1)
+	RegisterUnary(server, earlyUnsafeMethod, newTestMessage, func(ctx context.Context, request *testMessage) (*testMessage, error) {
+		countCall(ctx, &s.unsafe, &s.unsafeEarly)
 		return &testMessage{Value: request.Value}, nil
 	})
 	tlsConfig := pki.server.Clone()
@@ -214,6 +225,14 @@ func TestEarlyDataRunsOnlyOptedInCallsBeforeTheHandshake(t *testing.T) {
 	if got := server.unsafe.Load(); got != 2 {
 		t.Errorf("the other method ran %d times, want 2", got)
 	}
+	// Only the call served while the handshake was held back ran from early
+	// data: neither the priming call nor the held ones.
+	if got := server.safeEarly.Load(); got != 1 {
+		t.Errorf("the early-data method ran %d times from early data, want 1", got)
+	}
+	if got := server.unsafeEarly.Load(); got != 0 {
+		t.Errorf("the other method ran %d times from early data, want 0", got)
+	}
 }
 
 func TestEarlyDataReplayRunsNoOtherCall(t *testing.T) {
@@ -247,6 +266,9 @@ func TestEarlyDataReplayRunsNoOtherCall(t *testing.T) {
 	eventually(t, "the replica holding the replayed call", func() bool { return held.Load() == 2 })
 	if got := replica.unsafe.Load(); got != 0 {
 		t.Errorf("the replayed call of the other method ran %d times", got)
+	}
+	if got := replica.safeEarly.Load(); got != 1 {
+		t.Errorf("the replayed early-data call ran from early data %d times, want 1", got)
 	}
 }
 
@@ -334,6 +356,9 @@ func TestEarlyDataRejectedSendsCallsAgain(t *testing.T) {
 	}
 	if got := refusing.unsafe.Load(); got != 1 {
 		t.Errorf("the call of the other method ran %d times, want 1", got)
+	}
+	if got := refusing.safeEarly.Load() + refusing.unsafeEarly.Load(); got != 0 {
+		t.Errorf("%d calls ran from early data the server rejected", got)
 	}
 	// The connection serves calls normally afterwards.
 	callEarly(t, channel, earlySafeMethod, WithEarlyData())

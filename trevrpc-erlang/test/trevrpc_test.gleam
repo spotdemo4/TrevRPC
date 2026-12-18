@@ -1562,7 +1562,7 @@ pub fn authorizer_interceptors_test() {
 
 /// The transport a call travelled over reaches its handler and the server's
 /// hooks, and the channel that made it knows it, over QUIC and over the TCP
-/// fallback.
+/// fallback. Neither call runs from 0-RTT early data.
 pub fn transport_test() {
   [
     #(channel.Quic, transport.Quic, "quic"),
@@ -1575,6 +1575,7 @@ pub fn transport_test() {
     let handlers =
       greeter_trevrpc.Handlers(..handlers(), say_hello: fn(_request, call) {
         send(test_inbox, #("handler", handler.transport(call)))
+        handler.early_data(call) |> should.be_false
         Ok(HelloReply(message: "ok", index: 0))
       })
     let authorizer = fn(info: server.CallInfo) {

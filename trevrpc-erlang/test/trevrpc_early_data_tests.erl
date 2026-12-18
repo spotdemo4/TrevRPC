@@ -80,7 +80,8 @@ start_server(Credentials, EarlyData, Opts) ->
     Self = self(),
     ok = logger:update_handler_config(?MODULE, config, #{pid => Self}),
     Echo = fun(Name) ->
-        fun(Request, _Call) ->
+        fun(Request, Call) ->
+            Self ! {early_data, Name, trevrpc_call:early_data(Call)},
             Self ! {ran, Name},
             {ok, Request}
         end
@@ -96,6 +97,7 @@ start_server(Credentials, EarlyData, Opts) ->
                     kind => server_streaming,
                     early_data => true,
                     handler => fun(Request, Call) ->
+                        Self ! {early_data, watch, trevrpc_call:early_data(Call)},
                         Self ! {ran, watch},
                         ok = trevrpc_call:send(Call, Request),
                         ok = trevrpc_call:send(Call, Request)
@@ -129,6 +131,8 @@ primed_channel(Credentials, Relay, Opts) ->
     ok = trevrpc_channel:wait_until_ready(Channel, ?WAIT),
     ?assertMatch({ok, <<"prime">>, _}, trevrpc_client:unary(Channel, ?SAFE, <<"prime">>, #{})),
     ran(safe),
+    %% The first call of a new connection waits for nothing.
+    ?assertEqual(false, early_flag(safe)),
     %% The ticket follows the handshake.
     channel_event(Channel, ticket),
     Channel.
@@ -159,6 +163,7 @@ channel_event(Channel, Event) ->
 no_more_runs(Channel) ->
     ?assertMatch({ok, <<"last">>, _}, trevrpc_client:unary(Channel, ?SAFE, <<"last">>, #{})),
     ran(safe),
+    ?assertEqual(false, early_flag(safe)),
     ?assertNot(ran_again()).
 
 %% Makes a call in a process of its own, which sends the test process its
@@ -207,6 +212,14 @@ ran(Name) ->
     after ?WAIT -> error({not_run, Name})
     end.
 
+%% The `early_data` flag the handler of `Name` saw in the call it ran, the
+%% oldest not yet read.
+early_flag(Name) ->
+    receive
+        {early_data, Name, Flag} -> Flag
+    after ?WAIT -> error({no_early_flag, Name})
+    end.
+
 %% Whether a handler ran that the test did not wait for, among the runs that
 %% reached the test process (see no_more_runs/1).
 ran_again() ->
@@ -243,6 +256,9 @@ runs_only_opted_in_calls() ->
         %% erlang_quic sends their responses once it completes.
         ran(safe),
         ran(watch),
+        %% Both ran from early data: before the handshake completed.
+        ?assertEqual(true, early_flag(safe)),
+        ?assertEqual(true, early_flag(watch)),
         receive
             {held, ?UNSAFE} -> ok
         after ?WAIT -> error(not_held)
@@ -255,6 +271,10 @@ runs_only_opted_in_calls() ->
         ?assertMatch({ok, <<"honest">>, _}, result(Honest)),
         ran(unsafe),
         ran(unsafe),
+        %% Held calls ran after the handshake, so they are no early data,
+        %% although the lying one was sent early.
+        ?assertEqual(false, early_flag(unsafe)),
+        ?assertEqual(false, early_flag(unsafe)),
         %% Each call ran once.
         no_more_runs(Channel),
         ?assertMatch(#{early := false, status := ready}, trevrpc_channel:early_state(Channel))
@@ -282,7 +302,9 @@ server_without_early_data_holds_every_call() ->
         ?assertNot(waiting({ran, safe})),
         ok = trevrpc_test_early_relay:release(Relay),
         ?assertMatch({ok, <<"safe">>, _}, result(Safe)),
-        ran(safe)
+        ran(safe),
+        %% The server held it, so it ran after the handshake.
+        ?assertEqual(false, early_flag(safe))
     after
         closed(Channel),
         trevrpc_test_early_relay:stop(Relay),
@@ -310,6 +332,10 @@ rejected_calls_are_sent_again() ->
         ?assertMatch({ok, [<<"watch">>, <<"watch">>], {eof, _}}, result(Watch)),
         ran(safe),
         ran(watch),
+        %% The other server never saw early data: the calls were sent again
+        %% after its handshake.
+        ?assertEqual(false, early_flag(safe)),
+        ?assertEqual(false, early_flag(watch)),
         %% The connection serves calls as usual afterwards, and each call
         %% ran once.
         no_more_runs(Channel)
@@ -338,7 +364,8 @@ held_open_fails_at_its_deadline() ->
         ?assertMatch(
             {ok, <<"after">>, _}, trevrpc_client:unary(Channel, ?UNSAFE, <<"after">>, #{})
         ),
-        ran(unsafe)
+        ran(unsafe),
+        ?assertEqual(false, early_flag(unsafe))
     after
         closed(Channel),
         trevrpc_test_early_relay:stop(Relay),
@@ -386,6 +413,7 @@ recovers_from_a_handshake_that_never_completes() ->
         %% does the fresh one: the race ends without a connection, so the
         %% early call fails with its connection, and the held open fails.
         ran(safe),
+        ?assertEqual(true, early_flag(safe)),
         ?assertMatch({error, #{code := unavailable}}, result(Early)),
         ?assertMatch({error, #{code := unavailable}}, result(Held)),
         %% Once packets pass again, the channel reconnects.

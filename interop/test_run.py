@@ -68,6 +68,16 @@ class CellsTest(unittest.TestCase):
             cells[2].command,
         )  # fmt: skip
 
+    def test_only_the_quic_lane_resumes_through_the_early_data_relay(self) -> None:
+        client = harness.NamedCommand("go", ["trevrpc-interop-go"])
+
+        cells = run.native_cells(
+            client, FakeServer("rust"), self.certificate, Path("d.dict"), early=1005
+        )
+
+        self.assertEqual(["--early-addr", "127.0.0.1:1005"], cells[0].command[-2:])
+        self.assertEqual([False, False], ["--early-addr" in cell.command for cell in cells[1:]])
+
     def test_a_server_without_qmux_skips_those_lanes_and_lists_its_scenarios(self) -> None:
         client = harness.NamedCommand("go", ["trevrpc-interop-go"])
         server = FakeServer("erlang", {"native": 1001}, ["unary", "bidi"])
@@ -311,7 +321,7 @@ class RunCellTest(unittest.TestCase):
             ],
         )
 
-        [exemption] = harness.SCENARIO_EXEMPTIONS
+        [exemption] = [e for e in harness.SCENARIO_EXEMPTIONS if e.scenario == "editions"]
         self.assertEqual(
             "skipped: 0 cells, 2 scenarios in passing cells\n"
             "    go-to-erlang: 1 scenarios: editions (exempt)\n"

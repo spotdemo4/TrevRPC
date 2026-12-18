@@ -55,7 +55,7 @@ run(#{transport := Transport, id := Id, ref := Ref, router := Router, config := 
     TransportName = maps:get(transport_name, Spec),
     Handshake =
         case Spec of
-            #{handshake := pending} -> {pending, Router};
+            #{handshake := pending} -> {pending, Router, Transport};
             #{} -> complete
         end,
     case request(Stream, deadline(Initial), Config, {Sets, Handshake}) of
@@ -186,7 +186,7 @@ check_request(Payload, #{routes := Routes} = Config, {Sets, Handshake}) ->
         ok ?= check_method(Method),
         ok ?= check_kind(Kind),
         ok ?= check_stream_compression(Compression),
-        ok ?= hold(Method, Kind, Config, Handshake),
+        {ok, Early} ?= hold(Method, Kind, Config, Handshake),
         {ok, Metadata, Confirmed} ?= merge_metadata(Request, Sets),
         ok ?= validate_metadata(Metadata),
         {ok, Timeout} ?= timeout(Request),
@@ -195,7 +195,8 @@ check_request(Payload, #{routes := Routes} = Config, {Sets, Handshake}) ->
             route => route(Method, Kind, Routes),
             metadata => Metadata,
             timeout => Timeout,
-            connection_metadata => Confirmed
+            connection_metadata => Confirmed,
+            early_data => Early
         }}
     end.
 
@@ -203,14 +204,39 @@ check_request(Payload, #{routes := Routes} = Config, {Sets, Handshake}) ->
 %% the path can replay, until the handshake of its connection completes,
 %% which a replay never does, unless the server takes early data and the
 %% call's route does. Nothing else runs for the call before: not even the
-%% connection metadata it offers is stored.
+%% connection metadata it offers is stored. Returns whether the call runs
+%% from early data: only one that did not wait for a handshake that was
+%% still pending.
 hold(_Method, _Kind, _Config, complete) ->
-    ok;
-hold(Method, Kind, Config, {pending, Router}) ->
+    {ok, false};
+hold(Method, Kind, Config, {pending, Router, Transport}) ->
     case early_route(Method, Kind, Config) of
-        true -> ok;
-        false -> held(Method, Router)
+        true ->
+            %% The handshake may have completed since the connection's
+            %% process last heard of it: nothing replayed such a call.
+            {ok, handshaking(Transport)};
+        false ->
+            case held(Method, Router) of
+                ok -> {ok, false};
+                {error, _} = Error -> Error
+            end
     end.
+
+%% Whether the QUIC handshake of `Transport` is still going. The connection's
+%% process learns that it completed only after it read the packets of the
+%% flight that completed it, which can carry the client's first calls: those
+%% were encrypted with keys a replay lacks, so only the QUIC connection's
+%% answer, `unknown` until its handshake completed, tells them from 0-RTT
+%% data. A connection that cannot answer counts as still handshaking.
+handshaking({quic, Conn}) ->
+    try quic:early_data_accepted(Conn) of
+        unknown -> true;
+        _ -> false
+    catch
+        exit:_ -> true
+    end;
+handshaking(_Transport) ->
+    true.
 
 early_route(Method, Kind, #{early_data := true, routes := Routes}) ->
     case Routes of
@@ -452,6 +478,7 @@ call_info(#{request := #{method := Method, kind := Kind}} = Checked, Deadline) -
         metadata => maps:get(metadata, Checked),
         peer => maps:get(peer, Checked),
         transport => maps:get(transport, Checked),
+        early_data => maps:get(early_data, Checked),
         deadline => Deadline
     }.
 
@@ -625,6 +652,7 @@ serve(#{stream := Stream0, router := Router, route := Route, config := Config} =
         context = Context,
         peer = maps:get(peer, Spec),
         transport = maps:get(transport, Spec),
+        early_data = maps:get(early_data, Spec),
         stats = maps:get(stats, Spec),
         priority = ClientPriority
     },

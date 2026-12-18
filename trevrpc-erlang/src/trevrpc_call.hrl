@@ -29,6 +29,8 @@
     peer :: {inet:ip_address(), inet:port_number()} | undefined,
     %% What the call travelled over.
     transport :: trevrpc:transport(),
+    %% Whether the call runs from 0-RTT early data.
+    early_data :: boolean(),
     %% Where the stats of the call's connection come from.
     stats :: trevrpc_connection_stats:source(),
     %% The latest priority the client gave the call, if any: the REQUEST's

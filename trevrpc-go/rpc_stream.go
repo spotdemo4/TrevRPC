@@ -251,11 +251,13 @@ func handleRPCStream(ctx, serveCtx context.Context, server *Server, stream rpcSt
 	// A call that may have arrived as 0-RTT early data, which can be a
 	// replay, runs only once the handshake completes, unless its method opts
 	// in to early data. Before it, the server only read the request.
-	if err := awaitHandshake(ctx, stream, route); err != nil {
+	early, err := awaitHandshake(ctx, stream, route)
+	if err != nil {
 		status := runtime.failRequest(ctx, startedAt, request, 0, err)
 		writeStatusAndAbort(stream, status, options.MaxFrameSize, slot)
 		return
 	}
+	request.earlyData = early
 	// The connection's metadata joins the call's before anything reads it.
 	err = streamConnectionMetadata(stream).resolve(request)
 	if err == nil {

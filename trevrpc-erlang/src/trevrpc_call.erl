@@ -35,6 +35,7 @@ echo(Call) ->
     context/1,
     peer/1,
     transport/1,
+    early_data/1,
     connection_stats/1,
     request_priority/1,
     set_priority/2,
@@ -110,6 +111,19 @@ fallbacks, so a handler can tell a client that fell back from UDP.
 """.
 -spec transport(call()) -> trevrpc:transport().
 transport(#call{transport = Transport}) -> Transport.
+
+-doc """
+Whether the call runs from 0-RTT early data, before the handshake of its
+connection completed, so that anyone on the path could have replayed it,
+from any source address. Only a call of a route with `early_data => true`
+runs so, on a server with `early_data => true` and a native QUIC
+connection whose handshake was still pending when the call arrived. Every
+other call waits for the handshake first, and a call on another transport
+has none: it gets `false`. Do not key rate limits or authorization on
+`peer/1` when this is `true`.
+""".
+-spec early_data(call()) -> boolean().
+early_data(#call{early_data = EarlyData}) -> EarlyData.
 
 -doc """
 A snapshot of the stats of the connection the call runs on, read now:

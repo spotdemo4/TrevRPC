@@ -246,19 +246,25 @@ async fn read_request<C: MuxConnection>(
     // A call that may have arrived as 0-RTT early data, which can be a replay, runs only once the
     // handshake completes, unless its route takes early data. Before it, the server only read
     // the request.
+    let mut early_data = false;
     let incoming = match (incoming, handshake) {
-        (Ok(incoming), Some(mut gate))
-            if !gate.is_completed()
-                && !server.route_early_data(incoming.request.method.as_str()) =>
-        {
-            tracing::debug!(
-                method = incoming.request.method.as_str(),
-                "call held until the handshake completes"
-            );
-            unless_shutting_down(shutdown, gate.completed())
-                .await
-                .unwrap_or_else(|| Err(Error::from(Status::unavailable("server is shutting down"))))
-                .map(|()| incoming)
+        (Ok(incoming), Some(mut gate)) if !gate.is_completed() => {
+            if server.route_early_data(incoming.request.method.as_str()) {
+                // It runs from early data, before the handshake completed.
+                early_data = true;
+                Ok(incoming)
+            } else {
+                tracing::debug!(
+                    method = incoming.request.method.as_str(),
+                    "call held until the handshake completes"
+                );
+                unless_shutting_down(shutdown, gate.completed())
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(Error::from(Status::unavailable("server is shutting down")))
+                    })
+                    .map(|()| incoming)
+            }
         }
         (incoming, _) => incoming,
     };
@@ -266,6 +272,7 @@ async fn read_request<C: MuxConnection>(
         incoming.remote_addr = remote_addr;
         incoming.transport = Some(transport);
         incoming.stats = stats;
+        incoming.early_data = early_data;
         resolve_connection_metadata(Some(connection_metadata), &mut incoming)?;
         open_flow(server, demux, &mut incoming)?;
         Ok(incoming)

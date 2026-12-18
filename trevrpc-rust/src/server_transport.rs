@@ -128,6 +128,9 @@ pub struct IncomingRequest {
     /// Where the stats of the request's connection come from, which the transport sets with the
     /// address.
     pub(crate) stats: Option<StatsSource>,
+    /// Whether the call runs from 0-RTT early data, before the handshake of its connection
+    /// completed, which the transport sets with the address.
+    pub(crate) early_data: bool,
 }
 
 /// Merges the connection metadata the REQUEST offers or refers to into its metadata, and stores
@@ -282,6 +285,7 @@ where
         remote_addr: None,
         transport: None,
         stats: None,
+        early_data: false,
     })
 }
 
@@ -324,6 +328,7 @@ where
         remote_addr,
         transport,
         stats,
+        early_data,
     } = incoming;
     async move {
         let cancellation = CancellationToken::new();
@@ -405,6 +410,7 @@ where
                 remote_addr,
                 transport,
                 stats,
+                early_data,
             };
             // Boxed, so that the futures of unary calls do not hold room for a streaming call's.
             Box::pin(handle_streaming_rpc(
@@ -428,6 +434,7 @@ where
             remote_addr,
             transport,
             stats,
+            early_data,
             priority: priority.clone(),
             ..CallInfo::default()
         };
@@ -506,6 +513,7 @@ pub async fn reject_stream<W, R>(
         remote_addr: _,
         transport,
         stats: _,
+        early_data: _,
     } = incoming;
     let status = Status::unavailable("too many concurrent streams on connection");
     server.record_rejected_request(&request, body.len(), transport, &status);
@@ -902,6 +910,7 @@ async fn handle_streaming_rpc<W, R>(
         remote_addr,
         transport,
         stats,
+        early_data,
     } = incoming;
     let completion = server.start_call(&request, body.len(), &cancellation, true, transport);
     let priority = response_priority(&server, &request, &send);
@@ -994,6 +1003,7 @@ async fn handle_streaming_rpc<W, R>(
                 remote_addr,
                 transport,
                 stats,
+                early_data,
                 priority,
                 client_priority: Some(client_priority),
                 supersede,

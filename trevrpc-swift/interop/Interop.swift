@@ -3,7 +3,7 @@
 //     trevrpc-interop-swift client --addr <host:port> --ca <cert.pem> [--server-name localhost]
 //                                  [--transport quic|tcp|auto] [--tcp-addr <host:port>]
 //                                  [--expect-transport quic|qmux] [--dictionary <file>]
-//                                  [--scenarios <name,...>]
+//                                  [--scenarios <name,...>] [--early-addr <host:port>]
 //
 // Prints `ok <name>`, `fail <name>: <reason>` or `skip <name>: <reason>` for each scenario, and
 // exits 0 only if every scenario it ran passed. `--transport` picks native QUIC (`quic`), QMux over
@@ -410,6 +410,7 @@ let scenarios: [(String, Scenario)] = [
     ("priority", .run(priority)),
     ("priority-update", .run(priorityUpdate)),
     ("editions", .run(editions)),
+    ("early-data", .run(earlyData)),
 ]
 
 let deadline = Duration.seconds(10)
@@ -450,12 +451,14 @@ struct Arguments {
     var expectTransport: String?
     var scenarios: Set<String>?
     var dictionary: String?
+    /// The relay's address for the scenario that sends early data. This client never does: it only accepts the flag.
+    var earlyAddr: String?
 }
 
 func parseArguments() -> Arguments {
     var args = CommandLine.arguments.dropFirst()
     let usage =
-        "usage: trevrpc-interop-swift client --addr <host:port> --ca <cert.pem> [--server-name <name>] [--transport quic|tcp|auto] [--tcp-addr <host:port>] [--expect-transport quic|qmux] [--dictionary <file>] [--scenarios <name,...>]"
+        "usage: trevrpc-interop-swift client --addr <host:port> --ca <cert.pem> [--server-name <name>] [--transport quic|tcp|auto] [--tcp-addr <host:port>] [--expect-transport quic|qmux] [--dictionary <file>] [--scenarios <name,...>] [--early-addr <host:port>]"
     guard args.first == "client" else { fail(usage, code: 2) }
     args = args.dropFirst()
     if args.first == "--help" || args.first == "-h" {
@@ -480,6 +483,7 @@ func parseArguments() -> Arguments {
         case "--scenarios": parsed.scenarios = Set(value.split(separator: ",").map(String.init))
         case "--tcp-addr": parsed.tcpAddr = value
         case "--dictionary": parsed.dictionary = value
+        case "--early-addr": parsed.earlyAddr = value
         default: fail("client: unknown flag \(flag)\n\(usage)", code: 2)
         }
     }

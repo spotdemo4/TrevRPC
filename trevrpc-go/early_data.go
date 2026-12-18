@@ -55,27 +55,33 @@ type handshakeStream interface {
 
 // awaitHandshake holds a call of route that arrived on stream until the
 // handshake of its connection completes, unless the route takes early data.
-// It fails when ctx ends first.
-func awaitHandshake(ctx context.Context, stream rpcStream, route route) error {
-	if route.earlyData {
-		return nil
-	}
-	early, ok := stream.(handshakeStream)
+// It reports whether the call runs before the handshake completed, from 0-RTT
+// early data, and fails when ctx ends first.
+func awaitHandshake(ctx context.Context, stream rpcStream, route route) (early bool, err error) {
+	handshakeStream, ok := stream.(handshakeStream)
 	if !ok {
-		return nil
+		return false, nil
 	}
-	handshake := early.trevrpcHandshake()
+	handshake := handshakeStream.trevrpcHandshake()
 	if handshake == nil {
-		return nil
+		return false, nil
+	}
+	if route.earlyData {
+		select {
+		case <-handshake:
+			return false, nil
+		default:
+			return true, nil
+		}
 	}
 	if testHookHandshakeHeld != nil {
 		testHookHandshakeHeld()
 	}
 	select {
 	case <-handshake:
-		return nil
+		return false, nil
 	case <-ctx.Done():
-		return statusFromContextError(ctx.Err())
+		return false, statusFromContextError(ctx.Err())
 	}
 }
 

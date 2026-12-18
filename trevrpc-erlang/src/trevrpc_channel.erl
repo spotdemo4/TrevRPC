@@ -65,8 +65,10 @@ data.
 -behaviour(gen_server).
 
 -ifdef(TEST).
--export([tcp_opts/1, tls_opts/2, connect_tls/6, early_state/1]).
+-export([tcp_opts/1, tls_opts/2, connect_tls/6]).
 -endif.
+%% Read by the interop client's early-data scenario too.
+-export([early_state/1]).
 
 -export([
     start_link/1,
@@ -2788,10 +2790,11 @@ closed_status() ->
 
 now_ms() -> erlang:monotonic_time(millisecond).
 
--ifdef(TEST).
-%% What the tests of early data watch: whether the channel holds a session
-%% ticket, whether a resumed connection takes early calls, and the
-%% connection of the ready generation.
+%% What the tests of early data and the interop client's early-data scenario
+%% watch: whether the channel holds a session ticket, whether a resumed
+%% connection takes early calls, and the connection of the ready generation.
+%% Not part of the API: it reads the state of the channel's process.
+-doc false.
 -spec early_state(pid()) -> #{atom() => term()}.
 early_state(Channel) ->
     #state{ticket = Ticket, early = Early, transport = Transport, status = Status} =
@@ -2803,6 +2806,7 @@ early_state(Channel) ->
         status => Status
     }.
 
+-ifdef(TEST).
 %% Tells the process registered as `{trevrpc_channel, early_test}` in
 %% persistent_term, if any, of `Event`, as `{trevrpc_channel_early, Channel,
 %% Event}`.

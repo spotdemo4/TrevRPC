@@ -274,6 +274,28 @@ test("the editions scenario fails when the server sets what the request left out
   );
 });
 
+test("the early-data scenario fails when the server says the call ran from early data", () =>
+  withWebTransport(
+    async (stream) => {
+      await stream.readRequest();
+      await stream.writeMessage(EchoResponseSchema, { message: "late", index: 0 });
+      await stream.writeStatus(Code.Ok, "", {
+        "interop-early-data": new TextEncoder().encode("1"),
+      });
+      await stream.finish();
+      await stream.stopSending();
+    },
+    async () => {
+      const results = await runScenarios({ url, scenarios: ["early-data"] });
+      assert.equal(results.length, 1);
+      assert.equal(results[0].ok, false);
+      assert.match(
+        results[0].reason,
+        /expected trailing metadata \{"interop-early-data":"0"\}, got \{"interop-early-data":"1"\}/,
+      );
+    },
+  ));
+
 test("the transport scenario fails when the server saw another transport than the channel", () =>
   withWebTransport(createEchoHandler({ transport: "websocket" }), async () => {
     const results = await runScenarios({ url, scenarios: ["transport"] });

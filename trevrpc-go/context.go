@@ -76,6 +76,12 @@ type HandlerContext struct {
 	// fallback for a client that could not use QUIC. It is "" for a context
 	// that NewHandlerContext built without one.
 	Transport TransportKind
+	// EarlyData reports whether the call runs from 0-RTT early data, before
+	// the handshake of its connection completed, so that anyone on the path
+	// could have replayed it, from any source address. Only the calls of
+	// routes with RouteEarlyData run so, on a listener with
+	// ListenOptions.EarlyData; every other call waits for the handshake.
+	EarlyData bool
 
 	// stats reads the stats of the call's connection, nil without them.
 	stats connectionStatsSource
@@ -153,6 +159,7 @@ func NewHandlerContext(ctx context.Context, info HandlerContext) context.Context
 		Metadata:   metadata,
 		RemoteAddr: info.RemoteAddr,
 		Transport:  info.Transport,
+		EarlyData:  info.EarlyData,
 
 		MethodDescriptor: info.MethodDescriptor,
 	}}}
@@ -171,6 +178,7 @@ func newHandlerContext(request *wireRequest) HandlerContext {
 		Metadata:      ownedMetadata(request.Metadata),
 		RemoteAddr:    request.peer.remoteAddr,
 		Transport:     request.peer.transport,
+		EarlyData:     request.earlyData,
 		stats:         request.peer.stats,
 		flow:          request.flow,
 		streams:       request.streams,

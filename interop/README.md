@@ -21,9 +21,10 @@ The Erlang runtime serves native QUIC, QMux over TLS, WebTransport, QMux over We
 HTTP mapping over HTTP/3 and HTTP/2, and calls native QUIC and QMux over TLS, as the Go and Rust
 runtimes do. Browsers reach it over every lane, the app lanes' page coming from its HTTP fallback,
 and the Android client over HTTP/3 and HTTP/2. Its server runs every scenario but
-`editions`, `validation` included, with `trevrpc_protovalidate`, and its client runs every scenario
-but `editions`: gpb cannot represent editions files, so the Erlang generator refuses
-`editions.proto` (see [Partial runtimes](#partial-runtimes)).
+`editions` and `early-data`, `validation` included, with `trevrpc_protovalidate`, and its client
+runs every scenario but `editions`: gpb cannot represent editions files, so the Erlang generator
+refuses `editions.proto`, and erlang_quic drops some 0-RTT datagrams (see
+[Partial runtimes](#partial-runtimes)).
 
 The Python client calls native QUIC and QMux over TLS, falling back from one to the other, and runs
 every scenario.
@@ -84,6 +85,17 @@ deleting its entry in `harness.py`, once the Erlang runtime serves and calls `Ed
 then putting `editions` back in `server_scenarios` of the Erlang server and replacing its
 client's `unsupported` entry with the scenario.
 
+A second exemption is narrower: Erlang servers, but not the Erlang client, may skip `early-data`.
+erlang_quic 3.4.0 drops a 0-RTT datagram that arrives right behind the connection's Initial
+([#1181](https://trev.zip/llc/TrevRPC/issues/1181)), as quic-go sends one now and then, so an early
+call can reach an Erlang server only after the handshake, and the cell fails at random. The Erlang
+server serves `EarlyDataEcho` but leaves `early-data` out of its readiness line, so every client
+skips it against that server, while the Erlang client runs it against the other servers. A
+readiness line lists scenarios for every lane at once, so this also skips the Erlang server's
+QMux, fallback, browser and Android cells, whose `late` call would pass. Removing
+the exemption takes a release of erlang_quic that fixes #1181, then deleting the entry in
+`harness.py` and putting `early-data` back in `server_scenarios` of the Erlang server.
+
 Every run that skipped
 anything ends with a summary of the skipped cells and of the passing cells that
 skipped scenarios, and says which runtimes those skips were allowed for, and which exempt skips
@@ -96,7 +108,7 @@ Erlang, Python or Swift; `B` a browser; `S` a server):
 
 | Cell                      | Client  | Transport                                                                                       |
 | ------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
-| `X-to-S`                  | Native  | QUIC, compressing with the interop dictionary                                                   |
+| `X-to-S`                  | Native  | QUIC, compressing with the interop dictionary, `early-data` resuming through the relay          |
 | `X-qmux-to-S`             | Native  | QMux over TLS on the server's TCP port, compressing with the interop dictionary                 |
 | `X-fallback-to-S`         | Native  | `auto`, with the QUIC address pointing at UDP port 24999, which nothing answers: must fall back |
 | `B-webtransport-to-S`     | Browser | WebTransport                                                                                    |
@@ -228,6 +240,16 @@ serves nor calls it (see [Partial runtimes](#partial-runtimes)).
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `EditionsEcho.Unary` | Respond with what the request held, changed so that a field the server failed to read cannot come back unchanged: `text_present` whether `text` was present; `text` the request's `text`, set only when it was present; `count` the request's `count` plus one; `point` the request's `point` with `x` and `y` swapped, set only when it was present; `packed` the request's `expanded` values and `expanded` its `packed` values; `open_level` and `closed_level` the request's, each set only when present; `points` the request's `points` in reverse order. |
 
+[`proto/early_data.proto`](proto/early_data.proto) defines `trevrpc.interop.v1.EarlyDataEcho`, whose
+one method sets the [`early_data`](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt) method
+option, so that it may run from 0-RTT early data. Servers accept early data on native QUIC for it,
+and every other call waits for the handshake, as always. It is a separate file for the same reason as
+`unreliable.proto`.
+
+| Method                | Behavior                                                                                                                                                                                                                                                             |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EarlyDataEcho.Unary` | Respond `{message: request.message, index: 0}`, ending with `OK` and trailing metadata `interop-early-data`: `1` if the call ran from 0-RTT early data, before the handshake of its connection completed, as the server's handler context reports it, `0` otherwise. |
+
 Every method also handles headers: when request metadata key `interop-header`
 is present with value `v`, the server sends response headers
 `{interop-header: v}` before its first response message, and its `OK` status
@@ -290,6 +312,7 @@ killed 5 seconds later.
 | `priority`              | `Unary {message: "p"}` three times with metadata `interop-priority: "1"`: with priority urgency 6, incremental; with urgency 1, not incremental; and with no priority                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `{message: "p"}` each time, with trailing metadata `{interop-priority: "u=6, i"}`, `{interop-priority: "u=1"}` and `{interop-priority: "none"}`: every client's priority reaches every server, over every transport, in the REQUEST                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `priority-update`       | `ServerStream` with priority urgency 6, incremental, priority updates enabled for the call, and metadata `interop-priority-update: "u=1"`; after the first response, change the call's priority to urgency 1, not incremental. Then `Bidi` with the same priority and metadata: send `"a"` and await its answer, change the priority to urgency 1, not incremental, send `"b"` and await its answer, then close the send side                                                                                                                                                                                                                                                       | `("u=6, i", 0)`, `("u=1", 1)`, then `OK`; then `("u=6, i", 0)`, `("u=1", 1)`, then `OK`: every client's priority update reaches every server, over every transport, the server-streaming call's with the request FIN held back. The Android client, whose HTTP mapping sends no updates, makes the same calls with `interop-priority-update: "u=6, i"` and no change, and expects `"u=6, i"` in every response                                                                                                                                                                                                                                                                                                                                                         |
 | `editions`              | `EditionsEcho.Unary {text: "", count: 41, point: {x: -1, y: 2}, packed: [1, 2, 300], expanded: [4, 5, 70000], open_level: OPEN_LEVEL_HIGH, closed_level: CLOSED_LEVEL_HIGH, points: [{x: 1, y: 2}, {x: 3, y: 4}]}`, then `EditionsEcho.Unary {}`                                                                                                                                                                                                                                                                                                                                                                                                                                    | `{text_present: true, text: "" (present), count: 42, point: {x: 2, y: -1}, packed: [4, 5, 70000], expanded: [1, 2, 300], open_level: OPEN_LEVEL_HIGH, closed_level: CLOSED_LEVEL_HIGH, points: [{x: 3, y: 4}, {x: 1, y: 2}]}`; then `{text_present: false, count: 1}`, with `text`, `point`, `open_level` and `closed_level` absent and no repeated values. Erlang servers do not list it and the Erlang client skips it                                                                                                                                                                                                                                                                                                                                               |
+| `early-data`            | With `--early-addr`: on a new QUIC channel with early data to that address and a session cache of the scenario's own, `EarlyDataEcho.Unary {message: "prime"}`, then, once the cache holds the session ticket, on another such channel that resumes the session, `EarlyDataEcho.Unary {message: "early"}` at once. Without it, and in clients that never send 0-RTT, `EarlyDataEcho.Unary {message: "late"}`                                                                                                                                                                                                                                                                        | `{message: <the request's>, index: 0}` with trailing metadata `{interop-early-data: "1"}` for `early` and `"0"` for `prime` and `late`. Erlang servers do not list it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 Every client runs `compressed-stream`, `refused-stream`, and `compressed-plain`
 and holds compression settings for them, so it stream-compresses, and compresses
@@ -346,6 +369,21 @@ Android client does, so `late` arrives there. The key, and the server's response
 with an urgency of their own, which exercises per-message priority on every
 stack; the scenario cannot check what it does to the order of arrival.
 
+`early-data` checks that a call really went as 0-RTT early data, between every pair of runtimes
+that can send and accept it: a fallback to a full handshake, a rejection of 0-RTT, or 0-RTT data
+that arrives late, after the handshake, all report `0` instead of `1`. On loopback a client gets the
+server's first flight a fraction of a millisecond after it sends its own, too soon for most to put
+the call in 0-RTT packets, as they would on a real network, so `run.py` puts a UDP relay
+([`relay.py`](relay.py)) in front of each server's QUIC port and passes its address to the
+`X-to-S` cells as `--early-addr`. The relay forwards every datagram, but holds back the server's
+datagrams to each new connection for 250 ms after the client's first Initial packet, so that the
+client cannot complete the handshake before its call goes out. The Go, Rust, Erlang and Python
+clients resume a session; the QMux and fallback lanes, which get no `--early-addr`, and the Swift,
+browser and Android clients, which never send 0-RTT (see
+[TLS Resumption and 0-RTT](../wiki/Connection-Lifecycle.md#tls-resumption-and-0-rtt)), make the
+`late` call, which checks that a method that takes early data works on every transport and never
+claims early data it did not get.
+
 Native clients running `unreliable` over `--transport quic` also check that
 their connection received QUIC DATAGRAM frames, which proves the
 server-to-client datagram path; `interop-datagrams-received` proves the other
@@ -367,6 +405,7 @@ have their own entry points but follow the same output contract.
   (`POST /trevrpc`), and WebTransport (`/trevrpc`) on a UDP port, and over QMux
   over TLS (ALPN `qmux-02.trevrpc-1`), HTTP/2 (`POST /trevrpc`), and QMux over
   WebSocket (`/trevrpc`, subprotocol `qmux-02.trevrpc-1`) on a TCP port.
+- Accepts 0-RTT early data on native QUIC, which only `EarlyDataEcho` runs from.
 - Once every listener is accepting, prints exactly one JSON line to stdout
   and flushes it:
   `{"native":<P>,"http3":<P>,"webtransport":<P>,"qmux":<T>,"http2":<T>,"websocket":<T>}`.
@@ -404,7 +443,7 @@ have their own entry points but follow the same output contract.
 <binary> client --addr <host:port> --ca <cert.pem> [--server-name localhost]
                 [--transport quic|tcp|auto] [--tcp-addr <host:port>]
                 [--expect-transport quic|qmux] [--dictionary <file>]
-                [--scenarios <name,...>]
+                [--scenarios <name,...>] [--early-addr <host:port>]
 ```
 
 - `--transport` selects QUIC only (`quic`, the default), QMux over TLS only
@@ -414,6 +453,9 @@ have their own entry points but follow the same output contract.
   transport.
 - `--dictionary` holds that zstd dictionary for compressed messages, as the
   server's flag does.
+- `--early-addr` is the UDP address of the relay through which `early-data`
+  resumes a session over QUIC (see [Scenarios](#scenarios)). Clients that never
+  send 0-RTT accept and ignore it.
 - Runs every scenario above in order, or with `--scenarios`, only the ones it
   names; an unknown name is a usage error.
 - Prints `ok <name>` or `fail <name>: <reason>` per scenario it runs to stdout,

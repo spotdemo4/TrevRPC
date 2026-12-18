@@ -8,6 +8,7 @@ import {
   PlainMessageSchema,
   RefusingEcho,
 } from "../build/interop/gen/compressed_pb.js";
+import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
 import {
   EditionsEcho,
   EditionsRequestSchema,
@@ -38,6 +39,7 @@ const CompressedEchoService = CompressedEcho.typeName;
 const RefusingEchoService = RefusingEcho.typeName;
 const ValidatedEchoService = ValidatedEcho.typeName;
 const EditionsEchoService = EditionsEcho.typeName;
+const EarlyDataEchoService = EarlyDataEcho.typeName;
 /** The server's stream compression; it holds no dictionaries. */
 const compression = await createCompression();
 /** Responses up to this size are sent as datagrams when the call has a flow. */
@@ -230,6 +232,8 @@ async function serve(stream, request, unary, session, transport) {
     await droppableBidi(stream, request, session);
   } else if (path.service === EditionsEchoService && path.method === "Unary") {
     await editionsUnary(stream, done);
+  } else if (path.service === EarlyDataEchoService && path.method === "Unary") {
+    await earlyDataUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "Unary") {
     await validatedUnary(stream, done);
   } else if (path.service === ValidatedEchoService && path.method === "ClientStream") {
@@ -329,6 +333,17 @@ async function editionsUnary(stream, done) {
   }
   await stream.writeMessage(EditionsResponseSchema, response);
   await done();
+}
+
+/**
+ * EarlyDataEcho.Unary: echoes the message, and reports in `interop-early-data` whether the call ran
+ * from 0-RTT early data. The fake streams stand in for a connection whose handshake completed
+ * first, so it is always "0".
+ */
+async function earlyDataUnary(stream, done) {
+  const request = await stream.readMessage(EchoRequestSchema);
+  await stream.writeMessage(EchoResponseSchema, { message: request.message, index: 0 });
+  await done(Code.Ok, "", { "interop-early-data": new TextEncoder().encode("0") });
 }
 
 async function validatedUnary(stream, done) {

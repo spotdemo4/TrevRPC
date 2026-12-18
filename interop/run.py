@@ -54,6 +54,7 @@ from harness import (
     stop_server,
     write_vectors_dictionary,
 )
+from relay import EarlyDataRelay
 
 BROWSER_LANES = ("webtransport", "websocket", "fallback", "app-webtransport", "app-websocket")
 BROWSER = "trevrpc-interop-browser"
@@ -100,7 +101,10 @@ class Passed:
 
     def exempt(self) -> list[tuple[str, ScenarioExemption]]:
         """The skipped scenarios that a SCENARIO_EXEMPTIONS entry allows the cell's runtimes."""
-        pairs = ((name, scenario_exemption(self.runtimes, name)) for name in self.skipped_scenarios)
+        client, server = self.runtimes or (None, None)
+        pairs = (
+            (name, scenario_exemption(name, client, server)) for name in self.skipped_scenarios
+        )
         return [(name, exemption) for name, exemption in pairs if exemption is not None]
 
     def unexempt(self) -> list[str]:
@@ -153,7 +157,7 @@ class Outcomes:
             lines.append(
                 "exempt skips, which are not failures (SCENARIO_EXEMPTIONS in harness.py):"
             )
-            lines += [f"    {e.runtime} may skip {e.scenario}: {e.reason}" for e in used]
+            lines += [f"    {e.who} may skip {e.scenario}: {e.reason}" for e in used]
         return "\n".join(lines)
 
     def allowed(self, may_skip: list[str]) -> str:
@@ -162,7 +166,7 @@ class Outcomes:
         if self.skipped or any(cell.unexempt() for cell in self.passed):
             reasons.append(f"the skips above are allowed for {', '.join(may_skip)}")
         if used := self.exemptions_used():
-            allowed = ", ".join(f"{e.scenario} for {e.runtime}" for e in used)
+            allowed = ", ".join(f"{e.scenario} for {e.who}" for e in used)
             reasons.append(f"the exempt skips are {allowed}")
         return "; ".join(reasons)
 
@@ -194,11 +198,17 @@ def unexpected_skip(
 
 
 def native_cells(
-    client: NamedCommand, server: Server, certificate: Certificate, dictionary: Path
+    client: NamedCommand,
+    server: Server,
+    certificate: Certificate,
+    dictionary: Path,
+    early: int | None = None,
 ) -> list[Cell]:
     """Every scenario over QUIC, over QMux over TLS, and over QUIC with a blocked UDP port, where
     the client must fall back to TCP. The QUIC and QMux lanes compress with `dictionary`, which
-    every server holds; the fallback lane does not, so both kinds of client are covered."""
+    every server holds; the fallback lane does not, so both kinds of client are covered. The QUIC
+    lane's early-data scenario resumes its sessions through the relay on UDP port `early`, in
+    front of the server's QUIC port."""
     native = server.ports.get("native")
     qmux = server.ports.get("qmux")
     tls = ["--ca", str(certificate.ca), "--server-name", "localhost"]
@@ -222,6 +232,8 @@ def native_cells(
         command += [*tls, "--transport", transport, "--expect-transport", expected]
         if compressed:
             command += ["--dictionary", str(dictionary)]
+        if transport == "quic" and early is not None:
+            command += ["--early-addr", f"127.0.0.1:{early}"]
         cells.append(Cell(name, [*command, *scenarios], runtimes))
     return cells
 
@@ -481,11 +493,15 @@ def execute(args: argparse.Namespace, work: Path) -> Outcomes:
             keychain.trust()
         for spec in servers:
             server = Server(spec.name, spec.command, certificate, out, server_arguments)
+            relay: EarlyDataRelay | None = None
             try:
+                if "native" in server.ports:
+                    relay = EarlyDataRelay(("127.0.0.1", server.port("native")))
+                early = None if relay is None else relay.port
                 cells = [
                     cell
                     for client in clients
-                    for cell in native_cells(client, server, certificate, dictionary)
+                    for cell in native_cells(client, server, certificate, dictionary, early)
                 ]
                 cells += [
                     cell
@@ -498,6 +514,8 @@ def execute(args: argparse.Namespace, work: Path) -> Outcomes:
                     if (failure := unexpected_skip(cell, outcome, args.may_skip)) is not None:
                         outcomes.add(failure)
             finally:
+                if relay is not None:
+                    relay.stop()
                 if (failure := stop_server(server)) is not None:
                     outcomes.add(failure)
     finally:

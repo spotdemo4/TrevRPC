@@ -25,4 +25,5 @@ export const ScenarioNames = Object.freeze([
   "priority",
   "priority-update",
   "editions",
+  "early-data",
 ]);

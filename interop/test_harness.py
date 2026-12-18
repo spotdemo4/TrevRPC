@@ -375,18 +375,33 @@ class ServiceTest(unittest.TestCase):
 
 class ScenarioExemptionTest(unittest.TestCase):
     def test_erlang_is_exempt_from_editions_alone(self) -> None:
-        for runtimes in [("go", "erlang"), ("erlang", "go"), ("erlang",)]:
-            with self.subTest(runtimes=runtimes):
-                exemption = harness.scenario_exemption(runtimes, "editions")
+        for client, server in [("go", "erlang"), ("erlang", "go"), (None, "erlang")]:
+            with self.subTest(client=client, server=server):
+                exemption = harness.scenario_exemption("editions", client, server)
                 assert exemption is not None
                 self.assertEqual(("erlang", "editions"), (exemption.runtime, exemption.scenario))
-        self.assertIsNone(harness.scenario_exemption(["go", "erlang"], "unary"))
-        self.assertIsNone(harness.scenario_exemption(["erlang"], "validation"))
+        self.assertIsNone(harness.scenario_exemption("unary", "go", "erlang"))
+        self.assertIsNone(harness.scenario_exemption("validation", server="erlang"))
 
     def test_no_other_runtime_is_exempt_from_editions(self) -> None:
-        for runtimes in [("go", "rust"), ("swift", "python"), ("chromium", "go"), ()]:
-            with self.subTest(runtimes=runtimes):
-                self.assertIsNone(harness.scenario_exemption(runtimes, "editions"))
+        for client, server in [
+            ("go", "rust"),
+            ("swift", "python"),
+            ("chromium", "go"),
+            (None, None),
+        ]:
+            with self.subTest(client=client, server=server):
+                self.assertIsNone(harness.scenario_exemption("editions", client, server))
+
+    def test_erlang_is_exempt_from_early_data_only_as_a_server(self) -> None:
+        for client in ["go", "erlang", "chromium", "android", None]:
+            with self.subTest(client=client):
+                exemption = harness.scenario_exemption("early-data", client, "erlang")
+                assert exemption is not None
+                self.assertEqual("erlang servers", exemption.who)
+        for client, server in [("erlang", "go"), ("erlang", "rust"), ("erlang", None)]:
+            with self.subTest(client=client, server=server):
+                self.assertIsNone(harness.scenario_exemption("early-data", client, server))
 
 
 class FailureSummaryTest(unittest.TestCase):

@@ -177,7 +177,8 @@ cooperates.
 %% (`/package.Service/Method`), split into its service and method names,
 %% its kind, its request metadata (the connection metadata merged in), the
 %% client's address if the transport knows it, the transport it travelled
-%% over (see `t:trevrpc:transport/0`), and its deadline in
+%% over (see `t:trevrpc:transport/0`), whether it runs from 0-RTT early
+%% data (`early_data`, see `trevrpc_call:early_data/1`), and its deadline in
 %% `erlang:monotonic_time(millisecond)` units. Interceptors also get the
 %% `context` that the authorizer and the interceptors before them passed
 %% on.
@@ -189,6 +190,7 @@ cooperates.
     metadata := trevrpc_metadata:metadata(),
     peer := {inet:ip_address(), inet:port_number()} | undefined,
     transport := trevrpc:transport(),
+    early_data := boolean(),
     deadline := trevrpc_stream:deadline(),
     context => map()
 }.

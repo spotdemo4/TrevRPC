@@ -14,16 +14,17 @@ use trevrpc::{Code, Error, MessageOptions, Metadata, Priority, SupersedeFilter};
 use crate::proto::editions::EditionsEchoClient;
 use crate::proto::validate::{FieldPathElement, Violations};
 use crate::proto::{
-    CompressedEchoClient, DroppableEchoClient, EchoClient, EchoRequest, EchoResponse, PlainMessage,
-    RefusingEchoClient, UnreliableEchoClient, ValidatedEchoClient, ValidatedRequest,
+    CompressedEchoClient, DroppableEchoClient, EarlyDataEchoClient, EchoClient, EchoRequest,
+    EchoResponse, PlainMessage, RefusingEchoClient, UnreliableEchoClient, ValidatedEchoClient,
+    ValidatedRequest,
 };
-use crate::{BoxError, Flags, connect, editions};
+use crate::{BoxError, Flags, connect, early_data, editions};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 /// Backstop for a scenario that hangs despite the per-call deadline.
 const SCENARIO_BACKSTOP: Duration = Duration::from_secs(15);
 
-type Scenario = Result<(), String>;
+pub(crate) type Scenario = Result<(), String>;
 type Echo = EchoClient<Channel>;
 type UnreliableEcho = UnreliableEchoClient<Channel>;
 type DroppableEcho = DroppableEchoClient<Channel>;
@@ -32,7 +33,7 @@ type RefusingEcho = RefusingEchoClient<Channel>;
 type ValidatedEcho = ValidatedEchoClient<Channel>;
 
 /// Every scenario, in the order they run.
-const SCENARIOS: [&str; 25] = [
+const SCENARIOS: [&str; 26] = [
     "unary",
     "unary-metadata",
     "unary-error",
@@ -58,6 +59,7 @@ const SCENARIOS: [&str; 25] = [
     "priority",
     "priority-update",
     "editions",
+    "early-data",
 ];
 
 /// The scenarios `--scenarios` selects.
@@ -124,6 +126,8 @@ pub async fn run(flags: &Flags, selected: Option<&Selection>) -> Result<bool, Bo
     passed &= report("priority-update", priority_update(&client), selected).await;
     let editions = EditionsEchoClient::new(channel.clone());
     passed &= report("editions", editions::scenario(&editions), selected).await;
+    let early = EarlyDataEchoClient::new(channel.clone());
+    passed &= report("early-data", early_data::scenario(flags, &early), selected).await;
 
     channel.close();
     endpoint.wait_idle().await;
@@ -515,7 +519,7 @@ pub(crate) fn rpc(error: Error) -> String {
     format!("rpc failed: {:?} {:?}", status.code(), status.message())
 }
 
-fn expect_response(actual: &EchoResponse, message: &str, index: u32) -> Scenario {
+pub(crate) fn expect_response(actual: &EchoResponse, message: &str, index: u32) -> Scenario {
     if actual.message == message && actual.index == index {
         Ok(())
     } else {

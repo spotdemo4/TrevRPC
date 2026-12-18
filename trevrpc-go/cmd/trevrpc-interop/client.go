@@ -57,6 +57,12 @@ func (c *connectionConfig) check(command string, allowed ...string) error {
 // options carries any further settings; its TLS, transport and TCP address
 // fields are overwritten. The context bounds the dial only.
 func (c *connectionConfig) dial(ctx context.Context, options trevrpc.DialOptions) (*trevrpc.Channel, error) {
+	return c.dialAddr(ctx, c.addr, options, nil)
+}
+
+// dialAddr is dial to addr, whose TLS sessions go to sessions, or to a cache
+// of the channel's own for nil.
+func (c *connectionConfig) dialAddr(ctx context.Context, addr string, options trevrpc.DialOptions, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
 	ca, err := os.ReadFile(c.caFile)
 	if err != nil {
 		return nil, fmt.Errorf("read CA: %w", err)
@@ -65,17 +71,17 @@ func (c *connectionConfig) dial(ctx context.Context, options trevrpc.DialOptions
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("CA file %s contains no certificates", c.caFile)
 	}
-	options.TLSConfig = &tls.Config{RootCAs: roots, ServerName: c.serverName}
+	options.TLSConfig = &tls.Config{RootCAs: roots, ServerName: c.serverName, ClientSessionCache: sessions}
 	options.Transport = transportPolicies[c.transport]
 	options.TCPAddr = c.tcpAddr
 	dialCtx, cancel := context.WithTimeout(ctx, scenarioTimeout)
 	defer cancel()
-	channel, err := trevrpc.Dial(dialCtx, c.addr, options)
+	channel, err := trevrpc.Dial(dialCtx, addr, options)
 	if err != nil {
 		if !isConnectFailure(err) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("could not connect to %s: %w", c.addr, err)
+		return nil, fmt.Errorf("could not connect to %s: %w", addr, err)
 	}
 	return channel, nil
 }
@@ -96,6 +102,9 @@ func isConnectFailure(err error) bool {
 type clientConfig struct {
 	connectionConfig
 	expectTransport string
+	// earlyAddr is the address of the relay through which the early-data
+	// scenario resumes a session over QUIC, if set.
+	earlyAddr string
 	// dictionary is a compression dictionary file, if set.
 	dictionary string
 	// scenarios is the --scenarios list, and selected the scenarios it names,
@@ -160,6 +169,11 @@ type scenarioEnv struct {
 	refusing   *interoppb.RefusingEchoClient
 	validated  *interoppb.ValidatedEchoClient
 	editions   *interoppb.EditionsEchoClient
+	// channel is the channel the clients above call on.
+	channel *trevrpc.Channel
+	// dialEarly opens a QUIC channel with early data through the relay of
+	// --early-addr, whose TLS sessions go to sessions, or is nil without one.
+	dialEarly func(ctx context.Context, sessions tls.ClientSessionCache) (*trevrpc.Channel, error)
 	// transport is the transport of the connection.
 	transport trevrpc.TransportKind
 	// currentTransport returns the transport of the channel's connection now,
@@ -212,6 +226,7 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 		refusing:         interoppb.NewRefusingEchoClient(channel),
 		validated:        interoppb.NewValidatedEchoClient(channel),
 		editions:         interoppb.NewEditionsEchoClient(channel),
+		channel:          channel,
 		transport:        channel.Transport(),
 		currentTransport: channel.Transport,
 		dial: func(ctx context.Context, options trevrpc.DialOptions) (*trevrpc.Channel, error) {
@@ -221,6 +236,13 @@ func runClient(ctx context.Context, config clientConfig, out io.Writer) (bool, e
 	}
 	if frames != nil {
 		env.datagramFrames = frames.datagramFrames.Load
+	}
+	if config.earlyAddr != "" {
+		early := config.connectionConfig
+		early.transport = "quic"
+		env.dialEarly = func(ctx context.Context, sessions tls.ClientSessionCache) (*trevrpc.Channel, error) {
+			return early.dialAddr(ctx, config.earlyAddr, trevrpc.DialOptions{Compression: compression, EarlyData: true}, sessions)
+		}
 	}
 	return runScenarios(ctx, env, config.selected, out)
 }
@@ -436,6 +458,7 @@ var scenarios = []scenario{
 	{"priority", runPriority},
 	{"priority-update", runPriorityUpdate},
 	{"editions", runEditions},
+	{"early-data", runEarlyData},
 }
 
 // runPriorityUpdate is the priority-update scenario: a server-streaming call

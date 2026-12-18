@@ -275,6 +275,8 @@ pub(crate) struct CallInfo {
     pub(crate) transport: Option<TransportKind>,
     /// Where the stats of the call's connection come from, `None` without a connection or stats.
     pub(crate) stats: Option<StatsSource>,
+    /// Whether the call runs from 0-RTT early data; see [`RequestContext::early_data`].
+    pub(crate) early_data: bool,
     /// The priority of the call's response stream, `None` where the transport has no stream
     /// priorities.
     pub(crate) priority: Option<SharedPriority>,
@@ -408,6 +410,8 @@ pub struct RequestContext {
     transport: Option<TransportKind>,
     /// Where the stats of the call's connection come from.
     stats: Option<StatsSource>,
+    /// Whether the call runs from 0-RTT early data.
+    early_data: bool,
     /// The priority the request carries.
     request_priority: Option<Priority>,
     /// The priority the client gave the call, as its `PRIORITY_UPDATE` frames change it; `None`
@@ -473,6 +477,7 @@ impl RequestContext {
             remote_addr: info.remote_addr,
             transport: info.transport,
             stats: info.stats,
+            early_data: info.early_data,
             request_priority,
             client_priority: info.client_priority,
             response_priority: info.priority,
@@ -495,6 +500,13 @@ impl RequestContext {
     #[must_use]
     pub const fn with_transport(mut self, transport: TransportKind) -> Self {
         self.transport = Some(transport);
+        self
+    }
+
+    /// Sets the flag [`RequestContext::early_data`] returns, for tests of handlers.
+    #[must_use]
+    pub const fn with_early_data(mut self, early_data: bool) -> Self {
+        self.early_data = early_data;
         self
     }
 
@@ -671,6 +683,17 @@ impl RequestContext {
     #[must_use]
     pub const fn transport(&self) -> Option<TransportKind> {
         self.transport
+    }
+
+    /// Returns whether the call runs from 0-RTT early data, before the handshake of its
+    /// connection completed, so that anyone on the path could have replayed it, from any source
+    /// address. Only the calls of routes with [`RouteOptions::with_early_data`] run so, on a
+    /// server with [`ServerOptions::with_early_data`]; every other call waits for the handshake.
+    /// False for a call after the handshake, on a server that rejected 0-RTT, or over a
+    /// transport other than native QUIC.
+    #[must_use]
+    pub const fn early_data(&self) -> bool {
+        self.early_data
     }
 
     /// Returns a snapshot of the stats of the connection the call runs on, read when it is

@@ -8,6 +8,8 @@ import {
   CompressedEchoCodecs,
   RefusingEchoCodecs,
 } from "../build/interop/gen/compressed_trevrpc.js";
+import { EarlyDataEcho } from "../build/interop/gen/early_data_pb.js";
+import { EarlyDataEchoCodecs } from "../build/interop/gen/early_data_trevrpc.js";
 import {
   ClosedLevel,
   EditionsEcho,
@@ -88,7 +90,7 @@ function incompressible(n) {
 
 /**
  * Scenarios take the Echo client and a context: `unreliable` is the UnreliableEcho client,
- * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `editions` the EditionsEcho client, `transport` the transport ("webtransport" or
+ * `droppable` the DroppableEcho client, `compressed` the CompressedEcho client, `validated` the ValidatedEcho client, `editions` the EditionsEcho client, `earlyData` the EarlyDataEcho client, `transport` the transport ("webtransport" or
  * "websocket") the channel connected over, and `open(options)` connects another channel to the
  * same server, which the scenario closes.
  */
@@ -549,6 +551,23 @@ const Scenarios = {
       points: [],
     });
   },
+
+  // The call goes out on the scenarios' channel, after its handshake: browsers manage their own
+  // TLS state and never send 0-RTT early data (see the TLS Resumption and 0-RTT section of
+  // wiki/Connection-Lifecycle.md), so the server must report that it did not run from it.
+  async "early-data"(_echo, { earlyData }) {
+    let metadata;
+    const response = await earlyData.unary(
+      { message: "late" },
+      {
+        onResponseMetadata: (received) => {
+          metadata = received;
+        },
+      },
+    );
+    expectEcho(response, "late", 0);
+    expectMetadata(metadata, { "interop-early-data": "0" }, "trailing metadata");
+  },
 };
 
 /**
@@ -745,6 +764,7 @@ export async function runScenarios({
       refusing: client(RefusingEcho, RefusingEchoCodecs),
       validated: client(ValidatedEcho, ValidatedEchoCodecs),
       editions: client(EditionsEcho, EditionsEchoCodecs),
+      earlyData: client(EarlyDataEcho, EarlyDataEchoCodecs),
       open,
       get transport() {
         return channel.transport;

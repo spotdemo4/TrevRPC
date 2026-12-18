@@ -21,6 +21,7 @@ use trevrpc::server::{
 use trevrpc::tcp::TcpFallback;
 use trevrpc::{BoxStream, Code, Error, MessageOptions, RpcKind, Status, SupersedeFilter};
 
+use crate::early_data::EarlyDataEchoService;
 use crate::editions::EditionsEchoService;
 use crate::proto::{
     self, BenchRequest, CelBenchRequest, CompressedEcho, DroppableEcho, Echo, EchoRequest,
@@ -43,7 +44,7 @@ pub(crate) struct EchoService;
 /// When the request carries the key with value `v`, the response headers are
 /// `{interop-header: v}` and the `OK` status carries trailing metadata `{interop-trailer: v}`.
 /// Without it the response has neither.
-fn answer_header(context: &RequestContext) -> Result<(), Status> {
+pub(crate) fn answer_header(context: &RequestContext) -> Result<(), Status> {
     let Some(value) = context.metadata().get(HEADER_METADATA_KEY) else {
         return Ok(());
     };
@@ -740,6 +741,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
             .with_http_enabled(true)
             .with_webtransport_enabled(true)
             .with_webtransport_admission(Some(WebTransportAdmission::new(admit_webtransport)))
+            .with_early_data(true)
             .with_connection_threads(connection_threads)
             .with_http_fallback(
                 flags
@@ -754,6 +756,7 @@ pub async fn run(flags: &Flags) -> Result<(), BoxError> {
     proto::register_validated_echo(&mut server, ValidatedEchoService);
     proto::register_validation_bench(&mut server, ValidationBenchService);
     proto::register_live_bench(&mut server, LiveBenchService);
+    proto::register_early_data_echo(&mut server, EarlyDataEchoService);
     proto::editions::register_editions_echo(&mut server, EditionsEchoService);
     register_refusing_echo(&mut server);
 

@@ -8,7 +8,7 @@ trevrpc-interop-erlang server --cert <pem> --key <pem> [--host 127.0.0.1] [--por
 trevrpc-interop-erlang client --addr <host:port> --ca <pem> [--server-name localhost]
                               [--transport quic|tcp|auto] [--tcp-addr <host:port>]
                               [--expect-transport quic|qmux] [--dictionary <file>]
-                              [--scenarios <name,...>]
+                              [--scenarios <name,...>] [--early-addr <host:port>]
 trevrpc-interop-erlang bench  --addr <host:port> --ca <pem> [--server-name localhost]
                               --transport quic|tcp [--tcp-addr <host:port>] --scenario <name>
                               [--size N] [--concurrency N] [--connections N]
@@ -47,8 +47,11 @@ implement as skipped.
 -doc """
 The scenarios this server passes; clients skip the others. Every scenario of
 interop/README.md but `editions`, whose service the runtime cannot serve
-until gpb can represent editions files (see `m:trevrpc_interop_client`).
-`interop/harness.py` allows exactly this skip.
+until gpb can represent editions files (see `m:trevrpc_interop_client`), and
+`early-data`: erlang_quic 3.4.0 drops a 0-RTT datagram that arrives right
+behind the connection's Initial, so an early call can reach this server only
+after the handshake (#1181). The server serves `EarlyDataEcho` all the same.
+`interop/harness.py` allows exactly these skips.
 """.
 -spec server_scenarios() -> [binary()].
 server_scenarios() ->
@@ -111,7 +114,8 @@ run(["client" | Args]) ->
             "tcp-addr",
             "expect-transport",
             "dictionary",
-            "scenarios"
+            "scenarios",
+            "early-addr"
         ])
     );
 run(["bench" | Args]) ->
@@ -180,7 +184,10 @@ start_server(#{"cert" := Cert, "key" := Key} = Flags) ->
         http => true,
         webtransport => true,
         webtransport_admission => fun(_Request) -> true end,
-        validator => validator()
+        validator => validator(),
+        %% EarlyDataEcho's route takes early data, which the server runs
+        %% only for the routes that do.
+        early_data => true
     }).
 
 -doc """
@@ -262,6 +269,7 @@ routes() ->
         Refusing,
         trevrpc_interop_v1_unreliable_echo:routes(#{bidi => fun unreliable/1}),
         trevrpc_interop_v1_droppable_echo:routes(#{bidi => fun droppable/1}),
+        trevrpc_interop_v1_early_data_echo:routes(#{unary => fun early_data/2}),
         trevrpc_interop_v1_validated_echo:routes(Validated),
         trevrpc_interop_v1_validation_bench:routes(Bench),
         trevrpc_interop_v1_live_bench:routes(trevrpc_interop_live)
@@ -279,6 +287,23 @@ unary(#{message := Message} = Request, Call) ->
         Status ->
             {error, Status}
     end.
+
+%% EarlyDataEcho.Unary: answers like Echo.Unary without a failure or a suffix,
+%% and its OK end always carries trailing metadata {interop-early-data: "1"}
+%% when the call ran from 0-RTT early data, else "0", alongside the
+%% trailers above.
+early_data(#{message := Message}, Call) ->
+    start(Call),
+    Result = ok(Call, response(Message, 0)),
+    Flag =
+        case trevrpc_call:early_data(Call) of
+            true -> <<"1">>;
+            false -> <<"0">>
+        end,
+    trevrpc_call:set_trailers(
+        Call, (trevrpc_call:trailers(Call))#{<<"interop-early-data">> => Flag}
+    ),
+    Result.
 
 %% Echo.Unary's OK end carries trailing metadata {interop-transport: name},
 %% the call's transport, when the request metadata has interop-transport,

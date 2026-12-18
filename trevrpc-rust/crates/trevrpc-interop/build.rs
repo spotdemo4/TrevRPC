@@ -14,15 +14,17 @@ use prost_types::compiler::CodeGeneratorResponse;
 /// `validated.proto` the `ValidatedEcho` service, whose requests carry `buf.validate` rules
 /// from `buf/validate/validate.proto`, vendored in the same directory, and
 /// `validation_bench.proto` the `ValidationBench` service of the validation benchmarks, and
-/// `live_bench.proto` the `LiveBench` service of the live frame benchmarks.
+/// `live_bench.proto` the `LiveBench` service of the live frame benchmarks, and
+/// `early_data.proto` the `EarlyDataEcho` service whose method takes 0-RTT early data.
 const INTEROP_PROTO_DIR: &str = "../../../interop/proto";
-const INTEROP_PROTOS: [&str; 6] = [
+const INTEROP_PROTOS: [&str; 7] = [
     "interop.proto",
     "unreliable.proto",
     "compressed.proto",
     "validated.proto",
     "validation_bench.proto",
     "live_bench.proto",
+    "early_data.proto",
 ];
 /// The directory holding `trevrpc/options.proto`, which the other files import.
 const TREVRPC_PROTO_DIR: &str = "../../../proto";

@@ -73,7 +73,7 @@ func runServer(ctx context.Context, config serverConfig, out, log io.Writer) err
 	return listener.Serve(ctx)
 }
 
-// newServer binds a listener for the Echo, UnreliableEcho, DroppableEcho, EditionsEcho and LiveBench services. Every browser session is
+// newServer binds a listener for the Echo, UnreliableEcho, DroppableEcho, EditionsEcho, EarlyDataEcho and LiveBench services. Every browser session is
 // admitted because browsers connect from arbitrary origins. A non-empty webRoot
 // is served through the HTTP fallback on the same ports. The server's
 // diagnostics go to logger.
@@ -95,6 +95,7 @@ func newServer(addr string, tlsConfig *tls.Config, webRoot string, compression *
 	interoppb.RegisterEchoServer(server, echoServer{})
 	interoppb.RegisterValidatedEchoServer(server, validatedEchoServer{})
 	interoppb.RegisterEditionsEchoServer(server, editionsEchoServer{})
+	interoppb.RegisterEarlyDataEchoServer(server, earlyDataEchoServer{})
 	interoppb.RegisterValidationBenchServer(server, validationBenchServer{})
 	interoppb.RegisterLiveBenchServer(server, liveBenchServer{})
 	interoppb.RegisterUnreliableEchoServer(server, unreliableEchoServer{})
@@ -104,7 +105,9 @@ func newServer(addr string, tlsConfig *tls.Config, webRoot string, compression *
 	// schema allows, as a server built from a schema without it would be.
 	trevrpc.RegisterClientStreaming(server, interoppb.RefusingEcho_ClientStream_FullMethodName,
 		func() *interoppb.EchoRequest { return &interoppb.EchoRequest{} }, echoServer{}.ClientStream)
-	return trevrpc.Listen(addr, server, trevrpc.ListenOptions{TLSConfig: tlsConfig})
+	// EarlyDataEcho runs from 0-RTT early data; every other call waits for
+	// the handshake.
+	return trevrpc.Listen(addr, server, trevrpc.ListenOptions{TLSConfig: tlsConfig, EarlyData: true})
 }
 
 // echoServer implements the behavior table in interop/README.md.

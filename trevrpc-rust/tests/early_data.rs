@@ -22,7 +22,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing_subscriber::layer::SubscriberExt as _;
 use trevrpc::client::{CallOptions, Channel, ChannelConfig};
-use trevrpc::server::{RouteOptions, Server, ServerOptions};
+use trevrpc::server::{RequestContext, RouteOptions, Server, ServerOptions};
 use trevrpc::{BoxStream, RpcKind};
 
 use crate::greeter;
@@ -42,6 +42,8 @@ struct Counts {
     safe: AtomicUsize,
     unsafe_: AtomicUsize,
     watch: AtomicUsize,
+    /// What `RequestContext::early_data` said for each call, with its method.
+    early: Mutex<Vec<(&'static str, bool)>>,
 }
 
 impl Counts {
@@ -55,6 +57,28 @@ impl Counts {
 
     fn watch(&self) -> usize {
         self.watch.load(Ordering::SeqCst)
+    }
+
+    /// Records whether the handler of `path` saw its call run from early data.
+    fn record(&self, path: &'static str, context: &RequestContext) {
+        self.early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((path, context.early_data()));
+    }
+
+    /// What the handlers of `path` saw, `false` before `true`.
+    fn early(&self, path: &str) -> Vec<bool> {
+        let mut flags: Vec<bool> = self
+            .early
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(method, _)| *method == path)
+            .map(|&(_, early)| early)
+            .collect();
+        flags.sort_unstable();
+        flags
     }
 }
 
@@ -318,6 +342,11 @@ async fn early_data_runs_only_opted_in_calls_before_the_handshake() -> TestResul
     ensure_eq!(counts.safe(), 2);
     ensure_eq!(counts.watch(), 1);
     ensure_eq!(counts.unsafe_(), 2);
+    // Only the calls served before the handshake completed ran from early data: not the priming
+    // call, and not the calls held until the handshake, whatever the client marked.
+    ensure_eq!(counts.early(SAFE), [false, true]);
+    ensure_eq!(counts.early(WATCH), [true]);
+    ensure_eq!(counts.early(UNSAFE), [false, false]);
     channel.close();
     server.stop(TEST_TIMEOUT).await
 }
@@ -370,6 +399,9 @@ async fn a_replayed_flight_runs_no_other_call() -> TestResult {
     })
     .await?;
     ensure_eq!(replayed.unsafe_(), 0);
+    // The replayed calls ran from early data, the replica never saw the handshake complete.
+    ensure_eq!(replayed.early(SAFE), [true]);
+    ensure_eq!(replayed.early(WATCH), [true]);
     channel.close();
     server.stop(TEST_TIMEOUT).await?;
     replica.stop(TEST_TIMEOUT).await
@@ -410,6 +442,11 @@ async fn calls_the_server_rejected_are_sent_again() -> TestResult {
     call(channel.clone(), SAFE, true).await?;
     watch(channel.clone()).await?;
     call(channel.clone(), UNSAFE, false).await?;
+    // A server that rejects 0-RTT runs no call from early data, the client's resent ones
+    // included.
+    ensure_eq!(counts.early(SAFE), [false; 4]);
+    ensure_eq!(counts.early(WATCH), [false; 3]);
+    ensure_eq!(counts.early(UNSAFE), [false; 2]);
     channel.close();
     server.stop(TEST_TIMEOUT).await?;
     refusing.stop(TEST_TIMEOUT).await
@@ -436,13 +473,15 @@ async fn serve_tls(
     server.route_with_options(
         SAFE,
         RouteOptions::new().with_early_data(),
-        move |_, body| {
+        move |context, body| {
+            safe.record(SAFE, &context);
             safe.safe.fetch_add(1, Ordering::SeqCst);
             async move { Ok(body.to_vec()) }
         },
     );
     let unsafe_ = Arc::clone(&counts);
-    server.route_with_options(UNSAFE, RouteOptions::new(), move |_, body| {
+    server.route_with_options(UNSAFE, RouteOptions::new(), move |context, body| {
+        unsafe_.record(UNSAFE, &context);
         unsafe_.unsafe_.fetch_add(1, Ordering::SeqCst);
         async move { Ok(body.to_vec()) }
     });
@@ -451,7 +490,8 @@ async fn serve_tls(
         WATCH,
         RpcKind::ServerStreaming,
         RouteOptions::new().with_early_data(),
-        move |_, body, _| {
+        move |context, body, _| {
+            watch.record(WATCH, &context);
             watch.watch.fetch_add(1, Ordering::SeqCst);
             let replies: BoxStream<Vec<u8>> = Box::pin(futures_util::stream::iter([
                 Ok(body.to_vec()),

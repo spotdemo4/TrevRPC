@@ -121,6 +121,15 @@ pub fn supersede_matching(
 @external(erlang, "trevrpc_gleam_ffi", "handler_transport")
 pub fn transport(call: Call(request, response)) -> Transport
 
+/// Whether the call runs from 0-RTT early data, before the handshake of its
+/// connection completed, so that anyone on the path could have replayed it,
+/// from any source address. Only a call of a route that takes early data runs
+/// so, on a server with `early_data` and a native QUIC connection; every
+/// other call waits for the handshake and gets `False`. Do not key rate
+/// limits or authorization on the client's address when this is `True`.
+@external(erlang, "trevrpc_call", "early_data")
+pub fn early_data(call: Call(request, response)) -> Bool
+
 /// Reads a snapshot of the stats of the connection the call runs on: its
 /// round-trip time, congestion window, and what the server sent and lost
 /// (see `connection_stats.ConnectionStats`).

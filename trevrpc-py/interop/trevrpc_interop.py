@@ -4,7 +4,7 @@
     trevrpc_interop.py client --addr <host:port> --ca <cert.pem> [--server-name localhost]
                               [--transport quic|tcp|auto] [--tcp-addr <host:port>]
                               [--expect-transport quic|qmux] [--dictionary <file>]
-                              [--scenarios <name,...>]
+                              [--scenarios <name,...>] [--early-addr <host:port>]
 
 Prints `ok <name>`, `fail <name>: <reason>` or `skip <name>: <reason>` for each scenario, and exits
 0 only if every scenario it ran passed. `--transport` maps to the channel's transport policy: QUIC
@@ -22,9 +22,11 @@ from pathlib import Path
 
 import trevrpc
 import trevrpc_bench
+from aioquic import tls
 from gen.buf.validate.validate_pb import Violations
 from gen.compressed_pb import PlainMessage
 from gen.compressed_trevrpc import CompressedEchoClient, RefusingEchoClient
+from gen.early_data_trevrpc import EarlyDataEchoClient
 from gen.editions_pb import (
     ClosedLevel,
     EditionsPoint,
@@ -46,13 +48,18 @@ INTEROP_MESSAGE_TYPES = ("trevrpc.interop.v1.EchoRequest", "trevrpc.interop.v1.E
 STREAM_COMPRESSED_RECEIVED = "interop-stream-compressed-received"
 FIELD_COMPRESSED_RECEIVED = "interop-field-compressed-received"
 PLAIN_COMPRESSED_RECEIVED = "interop-plain-compressed-received"
+EARLY_DATA = "interop-early-data"
+
+SESSION_TICKET_TIMEOUT = 5.0
+"""How long the early-data scenario waits for the session ticket of its first connection, which
+arrives after the handshake, in seconds."""
 
 
 @dataclass(frozen=True)
 class Clients:
     channel: trevrpc.Channel
     new_channel: Callable[..., trevrpc.Channel]
-    """Opens another channel with the same settings and these options."""
+    """Opens another channel with the same settings and these options, to `address` if given."""
     echo: EchoClient
     compressed: CompressedEchoClient
     refusing: RefusingEchoClient
@@ -60,6 +67,9 @@ class Clients:
     droppable: DroppableEchoClient
     validated: ValidatedEchoClient
     editions: EditionsEchoClient
+    early_data: EarlyDataEchoClient
+    early_addr: str | None
+    """The relay's address for the early-data scenario, or None to run it on `channel`."""
 
 
 class ScenarioError(Exception):
@@ -748,6 +758,76 @@ async def editions(clients: Clients) -> None:
     expect([], points(response), "empty request: points")
 
 
+class SessionStore:
+    """The session ticket a channel's QUIC connection got, for the next channel to resume. A
+    channel keeps its newest ticket itself, privately, and the runtime has no store to share
+    between channels, so this takes it from the channel the way tests/test_early_data.py does."""
+
+    def __init__(self) -> None:
+        self.ticket: tls.SessionTicket | None = None
+        self.received = asyncio.Event()
+
+    def keep_from(self, channel: trevrpc.Channel) -> None:
+        """Makes `channel` hand every session ticket it gets to this store."""
+
+        def keep(ticket: tls.SessionTicket) -> None:
+            self.ticket = ticket
+            self.received.set()
+
+        channel._keep_session_ticket = keep  # type: ignore[method-assign]  # pyrefly: ignore
+
+    def resume(self, channel: trevrpc.Channel) -> None:
+        """Makes `channel`'s first QUIC connection resume the stored session."""
+        channel._session_ticket = self.ticket
+
+
+async def call_early_data(client: EarlyDataEchoClient, message: str, early: str) -> None:
+    """Calls EarlyDataEcho.Unary and expects its echo and the trailing metadata
+    `{interop-early-data: early}`."""
+    trailers: list[trevrpc.Metadata] = []
+    response = await client.unary(
+        EchoRequest(message=message), on_response_metadata=trailers.append
+    )
+    expect_response(response, message, 0)
+    expect([{EARLY_DATA: early.encode()}], trailers, "trailers")
+
+
+async def early_data(clients: Clients) -> None:
+    """Without an early address, a call on the scenarios' channel, which sends no early data, that
+    the server says did not run from it. With one, a call on a QUIC channel that has no session
+    yet, then, once its session ticket is in, a call at once on a second channel that resumes
+    that session, which the server says ran from early data: the relay in front of the address
+    holds back the server's first flight, so the handshake cannot complete before the call goes
+    out."""
+    if clients.early_addr is None:
+        await call_early_data(clients.early_data, "late", "0")
+        return
+    store = SessionStore()
+    try:
+        async with clients.new_channel(
+            clients.early_addr, transport="quic", early_data=True
+        ) as channel:
+            store.keep_from(channel)
+            await call_early_data(EarlyDataEchoClient(channel), "prime", "0")
+            try:
+                async with asyncio.timeout(SESSION_TICKET_TIMEOUT):
+                    await store.received.wait()
+            except TimeoutError:
+                raise ScenarioError(
+                    f"no session ticket within {SESSION_TICKET_TIMEOUT:g}s"
+                ) from None
+    except (ScenarioError, TrevRpcError) as error:
+        raise ScenarioError(f"first connection: {error}") from None
+    try:
+        async with clients.new_channel(
+            clients.early_addr, transport="quic", early_data=True
+        ) as channel:
+            store.resume(channel)
+            await call_early_data(EarlyDataEchoClient(channel), "early", "1")
+    except (ScenarioError, TrevRpcError) as error:
+        raise ScenarioError(f"resumed connection: {error}") from None
+
+
 def on_echo(
     scenario: Callable[[EchoClient], Awaitable[None]],
 ) -> Callable[[Clients], Awaitable[None]]:
@@ -783,6 +863,7 @@ SCENARIOS: dict[str, Scenario] = {
     "priority": priority,
     "priority-update": priority_update,
     "editions": editions,
+    "early-data": early_data,
 }
 
 DEADLINE = 10.0
@@ -800,15 +881,18 @@ async def run(args: argparse.Namespace) -> int:
         data = Path(args.dictionary).read_bytes()
         dictionaries = (trevrpc.Dictionary(data, INTEROP_MESSAGE_TYPES),)
 
-    def new_channel(**options: object) -> trevrpc.Channel:
+    def new_channel(address: str | None = None, **options: object) -> trevrpc.Channel:
+        settings: dict[str, object] = {
+            "transport": args.transport,
+            "tcp_address": args.tcp_addr or args.addr,
+        }
+        settings.update(options)
         return trevrpc.Channel(
-            args.addr,
+            address or args.addr,
             ca=args.ca,
             server_name=args.server_name,
-            transport=args.transport,
-            tcp_address=args.tcp_addr or args.addr,
             compression=trevrpc.Compression(dictionaries),
-            **options,  # pyrefly: ignore[bad-argument-type]
+            **settings,  # pyrefly: ignore[bad-argument-type]
         )
 
     channel = new_channel()
@@ -834,6 +918,8 @@ async def run(args: argparse.Namespace) -> int:
             DroppableEchoClient(channel),
             ValidatedEchoClient(channel),
             EditionsEchoClient(channel),
+            EarlyDataEchoClient(channel),
+            args.early_addr,
         )
         passed = True
         for name, scenario in SCENARIOS.items():
@@ -870,6 +956,7 @@ def main() -> int:
     client.add_argument("--expect-transport", choices=("quic", "qmux"))
     client.add_argument("--dictionary")
     client.add_argument("--scenarios")
+    client.add_argument("--early-addr")
     trevrpc_bench.add_parser(commands)
     args = parser.parse_args()
     if args.command == "bench":

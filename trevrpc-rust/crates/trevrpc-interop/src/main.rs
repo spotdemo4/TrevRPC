@@ -6,7 +6,7 @@
 //! trevrpc-interop-rust client --addr <host:port> --ca <pem> [--server-name localhost]
 //!                             [--transport quic|tcp|auto] [--tcp-addr <host:port>]
 //!                             [--expect-transport quic|qmux] [--dictionary <file>]
-//!                             [--scenarios <name,...>]
+//!                             [--scenarios <name,...>] [--early-addr <host:port>]
 //! trevrpc-interop-rust bench --addr <host:port> [--tcp-addr <host:port>] --ca <pem>
 //!                            [--server-name localhost] --transport quic|tcp
 //!                            --scenario unary|server-stream|client-stream|bidi|
@@ -35,6 +35,7 @@ mod bench;
 mod buffa_tests;
 mod client;
 mod connect;
+mod early_data;
 mod editions;
 mod live;
 mod proto;
@@ -78,6 +79,7 @@ async fn main() -> ExitCode {
                 "expect-transport",
                 "dictionary",
                 "scenarios",
+                "early-addr",
             ],
         )
         .and_then(|flags| {
