@@ -3,6 +3,7 @@ package zip.trev.trevrpc
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -309,6 +310,25 @@ class CompressionTest {
                 }
             assertEquals(Code.RESOURCE_EXHAUSTED, tooLarge.status.code)
         }
+
+    @Test
+    fun `level 0 compresses as level 1, not as libzstd's default of 3`() {
+        val message = vectors.getValue("ok.multi_segment.message")
+
+        fun payloads(level: Int): List<ByteArray?> {
+            val compression = Compression(listOf(Dictionary(dictionary, listOf("test.Request"))), level)
+            val withDictionary = checkNotNull(compression.call("test.Request", null, true))
+            val plain = checkNotNull(compression.call("test.Other", null, true, CompressMessages(requests = true)))
+            withDictionary.learn(listOf(d1))
+            plain.learn(listOf(PLAIN_DICTIONARY))
+            return listOf(plain.compressRequest(message), withDictionary.compressRequest(message))
+        }
+
+        assertEquals(1, Compression(emptyList(), level = 0).level)
+        payloads(0).zip(payloads(1)).forEach { (zero, one) -> assertArrayEquals(one, zero) }
+        // The message tells the two levels apart, with a dictionary and without.
+        payloads(0).zip(payloads(3)).forEach { (zero, three) -> assertFalse(zero.contentEquals(three)) }
+    }
 
     private fun compression(vararg types: String) = Compression(listOf(Dictionary(dictionary, types.toList())))
 

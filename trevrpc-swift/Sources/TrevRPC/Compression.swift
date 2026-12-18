@@ -60,19 +60,22 @@ public struct CompressionDictionary: Sendable {
 /// Compression without a dictionary and stream compression need no settings: a channel without
 /// any uses them, at level 1, on the methods whose schema allows them.
 public final class Compression: Sendable {
-    /// The zstd level of every message the channel compresses; 1 by default.
+    /// The zstd level of every message the channel compresses; 1 by default. A level of 0 means 1, as
+    /// in the other runtimes, not libzstd's default of 3.
     public let level: Int32
     let byID: [UInt32: LoadedDictionary]
     let byType: [String: LoadedDictionary]
     /// What a call that would compress asks the server about: no dictionary, then each dictionary.
     let query: [DictionaryInfo]
 
-    /// Loads `dictionaries`. Throws `INVALID_ARGUMENT` for an invalid dictionary, an ID used twice, a
-    /// message type in two dictionaries, or a level outside libzstd's range.
+    /// Loads `dictionaries`, to compress at `level`, where 0 means 1. Throws `INVALID_ARGUMENT` for an
+    /// invalid dictionary, an ID used twice, a message type in two dictionaries, or a level outside
+    /// libzstd's range.
     public init(dictionaries: [CompressionDictionary] = [], level: Int = 1) throws(RPCError) {
-        guard let level = Int32(exactly: level), compressionLevels.contains(level) else {
+        guard var level = Int32(exactly: level), compressionLevels.contains(level) else {
             throw RPCError(.invalidArgument, "zstd level \(level) is outside \(compressionLevels)")
         }
+        if level == 0 { level = 1 }
         self.level = level
         var byID: [UInt32: LoadedDictionary] = [:]
         var byType: [String: LoadedDictionary] = [:]

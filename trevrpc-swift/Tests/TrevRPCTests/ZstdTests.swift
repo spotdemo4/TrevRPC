@@ -60,6 +60,25 @@ func compressionError(_ body: () throws(CompressionError) -> [UInt8]) -> Compres
         #expect(ok?.level == 3)
         #expect(ok?.query == [DictionaryInfo(id: 0), DictionaryInfo(id: 1, fingerprint: goldenDictionary.fingerprint)])
     }
+
+    /// Level 0 means 1, as in the other runtimes, not libzstd's default of 3.
+    @Test func level0CompressesAsLevel1() throws {
+        let message = zstdGolden["ok.multi_segment.message"]!
+        func payloads(_ level: Int) throws -> [[UInt8]?] {
+            let config = try Compression(
+                dictionaries: [CompressionDictionary(zstdGolden["dict.d1.dictionary"]!)], level: level)
+            return [
+                compressMessage(message, .plain, level: config.level),
+                compressMessage(message, .dictionary(config.byID[1]!), level: config.level),
+            ]
+        }
+        #expect(try Compression(level: 0).level == 1)
+        #expect(try payloads(0) == payloads(1))
+        // The message tells the two levels apart, with a dictionary and without.
+        for (zero, three) in zip(try payloads(0), try payloads(3)) {
+            #expect(zero != three)
+        }
+    }
 }
 
 @Suite struct MessageCodecTests {

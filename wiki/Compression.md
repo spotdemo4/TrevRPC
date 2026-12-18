@@ -192,6 +192,7 @@ Negotiation keeps mixed deployments working: a message is compressed only with a
 
 ## Behavior
 
+- **Level:** each runtime's compression settings take one zstd level for everything the peer compresses: dictionaries, compression without a dictionary, stream compression and the zstd behind field compression. It is 1 by default, and a level of 0 means 1 in every runtime, not libzstd's own default of 3.
 - **Per message:** a message is compressed only when that makes it smaller, so incompressible messages cost nothing but the attempt.
 - **First call:** a client learns which dictionaries a connection shares from the server's first response, so the request messages of a connection's first call go uncompressed. Go, Rust, Erlang, Python, Swift and JavaScript clients start compressing a request stream as soon as that answer arrives.
 - **Kotlin:** Cronet does not say which calls share a connection, so the Kotlin client asks on every call, which adds about 14 bytes per dictionary to each REQUEST and ANSWER. Responses are compressed from the first call; a streaming request is compressed once its own call's answer arrives, and unary and server-streaming request messages never are.

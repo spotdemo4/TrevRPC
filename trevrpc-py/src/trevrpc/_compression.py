@@ -83,13 +83,16 @@ class Compression:
     """Compression settings for a channel: dictionaries and the zstd level.
 
     Compression without a dictionary and stream compression need no settings; the level applies to
-    them too. Raises `ValueError` for an invalid dictionary, an ID used twice, or a message type in
-    two dictionaries.
+    them too. `level` is 1 by default, and 0 means 1, as in the other runtimes, not libzstd's
+    default of 3. Raises `ValueError` for an invalid dictionary, an ID used twice, or a message
+    type in two dictionaries.
     """
 
     __slots__ = ("_by_id", "_by_type", "_compressors", "_plain", "_query", "level")
 
     def __init__(self, dictionaries: Iterable[Dictionary] = (), *, level: int = 1) -> None:
+        if level == 0:
+            level = 1
         self.level = level
         self._by_id: dict[int, LoadedDictionary] = {}
         self._by_type: dict[str, LoadedDictionary] = {}

@@ -807,6 +807,25 @@ ANSWER_FIELDS = RpcAnswer((), False, 0, False, field_compression=True)
 ANSWER_BOTH = RpcAnswer((), True, 0, False, field_compression=True)
 
 
+class LevelTest(unittest.TestCase):
+    def test_level_0_compresses_as_level_1(self) -> None:
+        """Level 0 means 1, as in the other runtimes, not libzstd's default of 3."""
+        message = b("ok.multi_segment.message")
+
+        def payloads(level: int) -> tuple[bytes | None, bytes | None]:
+            config = trevrpc.Compression(
+                (trevrpc.Dictionary(b("dict.d1.dictionary")),), level=level
+            )
+            assert config._plain is not None
+            return config._plain.compress(message), config._compressors[D1.id].compress(message)
+
+        self.assertEqual(trevrpc.Compression(level=0).level, 1)
+        self.assertEqual(payloads(0), payloads(1))
+        # The message tells the two levels apart, with a dictionary and without.
+        for zero, three in zip(payloads(0), payloads(3), strict=True):
+            self.assertNotEqual(zero, three)
+
+
 class OfferTest(unittest.TestCase):
     """What a call offers, decodes and encodes, with room for it and without."""
 

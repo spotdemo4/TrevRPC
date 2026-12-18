@@ -18,12 +18,16 @@ package zip.trev.trevrpc
  * Compression calls zstd-jni, which the application adds: `com.github.luben:zstd-jni` as an `aar`
  * on Android, or as a JAR on the JVM. Constructing a [Compression] without it fails.
  *
- * [level] is the zstd compression level of outgoing messages.
+ * [level] is the zstd compression level of outgoing messages, 1 by default; 0 means 1, as in the
+ * other runtimes, not libzstd's default of 3.
  */
 class Compression(
     dictionaries: List<Dictionary>,
-    val level: Int = 1,
+    level: Int = 1,
 ) {
+    /** The zstd level of outgoing messages: the one given, with 0 read as 1. */
+    val level: Int = if (level == 0) 1 else level
+
     /** The dictionaries this client holds. */
     val dictionaries: List<Dictionary> = dictionaries.toList()
 
@@ -43,7 +47,7 @@ class Compression(
         this.dictionaries.forEachIndexed { index, dictionary ->
             val configured =
                 try {
-                    ConfiguredDictionary(dictionary.data, level)
+                    ConfiguredDictionary(dictionary.data, this.level)
                 } catch (error: IllegalArgumentException) {
                     throw IllegalArgumentException("compression dictionary $index: ${error.message}", error)
                 }
@@ -56,7 +60,7 @@ class Compression(
             }
         }
         byType = types
-        plain = zstdCodec(null, level)
+        plain = zstdCodec(null, this.level)
     }
 
     /**

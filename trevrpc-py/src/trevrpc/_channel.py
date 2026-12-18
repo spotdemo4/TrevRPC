@@ -100,9 +100,9 @@ class ChannelOptions(TypedDict, total=False):
     """How long reconnects keep using QMux over TLS after it won a race, in seconds, before QUIC
     is tried again; 300 by default."""
     compression: Compression
-    """Dictionaries to compress messages with, and the zstd level (1 by default). Compression
-    without a dictionary and stream compression, on the methods whose schema allows them, need no
-    settings."""
+    """Dictionaries to compress messages with, and the zstd level (1 by default; 0 means 1).
+    Compression without a dictionary and stream compression, on the methods whose schema allows
+    them, need no settings."""
     connection_metadata: MetadataInput
     """Request metadata for every call of the channel, such as a bearer token. Each connection
     carries it until the server confirms it stored it, and calls refer to it after that. A call's

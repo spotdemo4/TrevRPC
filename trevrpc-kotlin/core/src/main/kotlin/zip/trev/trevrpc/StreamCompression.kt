@@ -115,7 +115,7 @@ private const val STREAM_DECODER_COST = 358_184L
 
 /**
  * libzstd's estimates of a compressing context with a 64 KiB window, by level from 1 to 22. Level 0
- * is libzstd's default, level 3; negative levels share one cheaper figure.
+ * means level 1, as [Compression.level] reads it; negative levels share one cheaper figure.
  */
 private val STREAM_ENCODER_COSTS =
     longArrayOf(
@@ -147,8 +147,7 @@ private const val STREAM_NEGATIVE_LEVEL_ENCODER_COST = 501_057L
 private fun streamEncoderCost(level: Int): Long =
     when {
         level < 0 -> STREAM_NEGATIVE_LEVEL_ENCODER_COST
-        level == 0 -> STREAM_ENCODER_COSTS[2]
-        else -> STREAM_ENCODER_COSTS[minOf(level, STREAM_ENCODER_COSTS.size) - 1]
+        else -> STREAM_ENCODER_COSTS[level.coerceIn(1, STREAM_ENCODER_COSTS.size) - 1]
     }
 
 /** Request messages go through the context from this message of the direction on. */
