@@ -20,7 +20,7 @@ packages = [
   { name = "telemetry", version = "1.4.3", build_tools = ["rebar3"], requirements = [], otp_app = "telemetry", source = "hex", outer_checksum = "17A63581CF2E832A238287F5FE6811E8CA1F333249F1376AD653164A3C4770D4" },
   { name = "trevrpc", version = "1.14.1", build_tools = ["gleam"], requirements = ["erlang_h1", "erlang_ws", "gleam_stdlib", "qmux", "telemetry", "trevrpc_h2", "trevrpc_quic", "trevrpc_webtransport"], source = "local", path = ".." },
   { name = "trevrpc_h2", version = "0.20.0", build_tools = ["rebar3"], requirements = [], otp_app = "h2", source = "hex", outer_checksum = "E62F3BEFC738C34A5A277FB9225AC1E838E83887582FB24D015CD5711F670D20" },
-  { name = "trevrpc_quic", version = "3.4.1", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "C653CE44A9BC777C37D35C2BB7D0AD49D9C409CCB45A505432F5B1180FCBBB58" },
+  { name = "trevrpc_quic", version = "3.4.3", build_tools = ["rebar3"], requirements = ["idna"], otp_app = "quic", source = "hex", outer_checksum = "FE7871D01D548C01B14C7C5C727FBACA7DE97F81F419974333B19E88F103A0DC" },
   { name = "trevrpc_webtransport", version = "0.5.17", build_tools = ["rebar3"], requirements = ["trevrpc_h2", "trevrpc_quic"], otp_app = "webtransport", source = "hex", outer_checksum = "F1C6ECC6B9C3F0BC771AD0FFCAB8F817D768E456DCCC923ADDD6FB25BD373011" },
 ]
 

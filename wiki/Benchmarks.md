@@ -319,7 +319,7 @@ The Erlang runtime runs on erlang_quic, which is pure Erlang, and a connection's
 
 Over QMux, which is in-tree and runs on OTP's `ssl`, Erlang runs from level with its QUIC throughput to 7 times it, ahead of Go and Rust over QMux on 4 KiB `unary` (48k calls per second against 44k and 39k) and `client-stream` (92k against 82k and 79k), and ahead of Rust over QMux on 4 KiB `bidi` (83k against 47k). With small messages it runs at 27-58% of Rust over QMux. One call at a time, an Erlang unary call takes 179 µs at the median over QMux and 212 µs over QUIC.
 
-Erlang's cells spread more across runs than the others' (38% for 64-byte `server-stream` over QUIC with 64 workers, whose runs carried 268k to 430k messages per second), so read single Erlang cells as rough. [#797](https://trev.zip/llc/TrevRPC/issues/797) and [#798](https://trev.zip/llc/TrevRPC/issues/798) track where a busy Erlang QUIC connection's time goes.
+Erlang's cells spread more across runs than the others' (38% for 64-byte `server-stream` over QUIC with 64 workers, whose runs carried 268k to 430k messages per second), so read single Erlang cells as rough. One busy Erlang QUIC connection runs in one process, which caps what it carries ([#798](https://trev.zip/llc/TrevRPC/issues/798)); TrevRPC's fork of erlang_quic has cut its per-packet costs ([#797](https://trev.zip/llc/TrevRPC/issues/797)).
 
 ### Python
 
@@ -888,22 +888,22 @@ The Android client runs `burst-stream` too. [#867](https://trev.zip/llc/TrevRPC/
 
 64 KiB at 10/s, as p50 / p99 in ms:
 
-| Runtime, transport       |   Alone | Bulk, same priority |  Bulk at urgency 7 |
-| ------------------------ | ------: | ------------------: | -----------------: |
-| Go, QUIC                 | 42 / 43 |             61 / 77 |            51 / 82 |
-| Go, QMux                 | 42 / 43 |             78 / 94 |            68 / 82 |
-| Rust, QUIC               | 45 / 49 |            89 / 152 |           64 / 132 |
-| Rust, QMux               | 42 / 42 |             67 / 90 |            64 / 89 |
-| Erlang, QUIC             | 43 / 43 |  43 / 446, 18% lost | 43 / 465, 18% lost |
-| Erlang, QMux             | 43 / 43 |            71 / 168 |           57 / 159 |
-| Python (Go server), QUIC | 44 / 44 |             55 / 59 |            45 / 48 |
-| Python (Go server), QMux | 43 / 43 |             78 / 92 |            68 / 83 |
+| Runtime, transport       |   Alone | Bulk, same priority | Bulk at urgency 7 |
+| ------------------------ | ------: | ------------------: | ----------------: |
+| Go, QUIC                 | 42 / 43 |             61 / 77 |           51 / 82 |
+| Go, QMux                 | 42 / 43 |             78 / 94 |           68 / 82 |
+| Rust, QUIC               | 45 / 49 |            89 / 152 |          64 / 132 |
+| Rust, QMux               | 42 / 42 |             67 / 90 |           64 / 89 |
+| Erlang, QUIC             | 43 / 43 |             43 / 44 |           43 / 44 |
+| Erlang, QMux             | 43 / 43 |            71 / 168 |          57 / 159 |
+| Python (Go server), QUIC | 44 / 44 |             55 / 59 |           45 / 48 |
+| Python (Go server), QMux | 43 / 43 |             78 / 92 |           68 / 83 |
 
 - **Small messages gain nothing from priority.** A 64-byte echo takes the next turn even when the bulk call shares its urgency, since the QUIC stacks and QMux senders take turns between the streams of one urgency. What it waits for is the link's queue, which the bulk call keeps full and no sender can reorder: on QUIC, Go's and the Python client's echoes take 9 ms more at the median with the bulk call at either priority.
 - **Larger messages do.** A 64 KiB echo shares the link with a bulk call of the same priority, and goes ahead of one at urgency 7: on Go's QUIC its median drops from 61 to 51 ms, on Rust's from 89 to 64 ms, from the Python client from 55 to 45 ms, on Go's QMux from 78 to 68 ms, and on Erlang's from 71 to 57 ms, against 42-45 ms alone. The tail stays with the link's queue.
 - **QMux over TLS** adds about 30 ms to small messages whatever the priorities, against 9 ms on QUIC: what TCP has accepted waits ahead of whatever the QMux scheduler picks next. Every runtime caps the unsent part at 16 KiB with `TCP_NOTSENT_LOWAT`, which cut the 64-byte medians next to the bulk call from about 192 to 49-53 ms on Go's, Rust's and the Python client's QMux, and Erlang's from 333 to 167 ms, with the bulk call's throughput within 1%. Erlang's QMux also let up to 256 KiB wait for its writer process, and about as much again in the socket's driver queue, where the scheduler could no longer reorder it; sizing that window to what the socket drains in 2 ms, between 16 and 256 KiB, brought its medians to 44-47 ms and lost none of the 64 KiB echoes, with loopback and 1 Gbit/s throughput within noise ([#916](https://trev.zip/llc/TrevRPC/issues/916)). Its p99, about 135 ms, stays above Go's 64 ms, as Rust's does at about 112 ms. Streaming throughput over a 20 ms round trip at 100 Mbit/s and a 50 ms one at 1 Gbit/s stayed within noise, except 64 concurrent 4 KiB uploads at 1 Gbit/s: their median fell 1% on Rust's QMux, 4% on Go's and 15% on Erlang's over six runs each. That is within Go's and Erlang's run-to-run spread (Erlang's runs ranged from 7,900 to 12,300 messages/s with the cap and without), so six runs cannot rule out a cost of that size either.
 - **Rust over QUIC** adds 20-30 ms at the median and about 95 ms at p99 for small messages, at either priority: quinn admits writes against the connection's flow-control credit and send window before it schedules them, so the bulk call's writes hold up the paced ones ([#892](https://trev.zip/llc/TrevRPC/issues/892)).
-- **Erlang over QUIC** used to starve calls of the bulk call's urgency: erlang_quic sent the data of one urgency in the order it was written, so a paced echo waited behind the 8-16 MB the bulk call kept queued, and none arrived within 500 ms next to a bulk call at the default priority ([#893](https://trev.zip/llc/TrevRPC/issues/893)). TrevRPC's fork of erlang_quic shares an urgency among its streams, and these Erlang QUIC rows come from a rerun with it (2026-12-18, `--table priority`, medians of up to three runs, on the same hosts and link): a 64-byte echo next to the bulk call takes 26 ms at the median at either priority, against Go's 29 ms, and a 64 KiB echo 43 ms, the 43 ms of the idle link. 18% of the 64 KiB echoes still take over 500 ms and count as lost, which is what the cell at urgency 7 showed before, so the bulk call's priority does not cause it; its cause is not known yet ([#1209](https://trev.zip/llc/TrevRPC/issues/1209)).
+- **Erlang over QUIC** used to starve calls of the bulk call's urgency: erlang_quic sent the data of one urgency in the order it was written, so a paced echo waited behind the 8-16 MB the bulk call kept queued, and none arrived within 500 ms next to a bulk call at the default priority ([#893](https://trev.zip/llc/TrevRPC/issues/893)). TrevRPC's fork of erlang_quic shares an urgency among its streams, and these Erlang QUIC rows come from a rerun with it (2026-12-18, `--table priority`, `trevrpc_quic` 3.4.3, medians of up to three runs, on the same hosts and link): a 64-byte echo next to the bulk call takes 26 ms at the median at either priority, against Go's 29 ms, and a 64 KiB echo 43 ms at the median and 44 ms at p99, the idle link's. Before 3.4.3, 12-18% of the 64 KiB echoes took over 500 ms, at either priority (12% and 18% in a same-session rerun on 3.4.1): erlang_quic refused any write that would take a connection's send queue past 16 MiB, which the bulk call kept between 8 and 16 MiB, and a refused write waited until the queue fell to half, about 1.5 s at the bulk call's rate. The fork keeps the queue's last MiB for streams with at most 256 KiB waiting, so the echo is admitted and takes its turn ([#1209](https://trev.zip/llc/TrevRPC/issues/1209)).
 
 ## Datagram messages
 
