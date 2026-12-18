@@ -256,9 +256,9 @@ plugins:
                     "gen/go".to_owned(),
                     vec![
                         "paths=source_relative".to_owned(),
-                        "annotate_code".to_owned(),
-                        "service_prefix=Api".to_owned(),
                         "go_package_prefix=example.com/app/gen/go".to_owned(),
+                        "service_prefix=Api".to_owned(),
+                        "annotate_code".to_owned(),
                     ]
                 )
             ),
@@ -266,7 +266,7 @@ plugins:
                 "js",
                 (
                     "web/src/gen".to_owned(),
-                    vec!["codecs".to_owned(), "target=ts".to_owned()]
+                    vec!["codecs=true".to_owned(), "target=ts".to_owned()]
                 )
             ),
         ])
@@ -290,8 +290,8 @@ plugins:
     assert_eq!(plugins, [("cpp", cpp), ("go-grpc", go_grpc)]);
 }
 
-/// Managed mode's Java defaults reach Kotlin, and a Go prefix that differs by path becomes M options
-/// for the protos without a `go_package`.
+/// Managed mode's Java defaults reach Kotlin, and a Go prefix that differs by path becomes
+/// `import_paths` for the protos without a `go_package`.
 #[test]
 fn managed_mode_reaches_the_languages_that_take_its_options() {
     let temp = repo(&[
@@ -339,7 +339,7 @@ plugins:
             "Mother/v1/other.proto=example.com/gen/other/v1;otherv1"
         ]
     );
-    assert_eq!(languages["kotlin"].1, ["java_multiple_files"]);
+    assert_eq!(languages["kotlin"].1, ["java_multiple_files=true"]);
     assert!(text.contains("Managed mode's java_package_prefix of buf.gen.yaml differs by path"));
 
     // A value every input proto gets is the option, though a rule for their path gives it, and
@@ -382,14 +382,14 @@ plugins:
     assert_eq!(options["go"].1, ["go_package_prefix=example.com/legacy"]);
     assert_eq!(
         options["kotlin"].1,
-        ["java_package_prefix=net", "java_multiple_files"]
+        ["java_package_prefix=net", "java_multiple_files=true"]
     );
     let (_, settings) = with_rules("  disable:\n    - path: vendored");
     let options = self::languages(&settings);
     assert_eq!(options["go"].1, ["go_package_prefix=example.com/gen"]);
     assert_eq!(
         options["kotlin"].1,
-        ["java_package_prefix=com", "java_multiple_files"]
+        ["java_package_prefix=com", "java_multiple_files=true"]
     );
     let (text, settings) = with_rules("  disable:\n    - path: acme");
     let options = self::languages(&settings);
@@ -413,13 +413,15 @@ fn buf_options_reach_the_plugins_that_had_them() {
 plugins:
   - local: protoc-gen-go
     out: gen
-  - local: protoc-gen-trevrpc-go
+  - local: tools/protoc-gen-trevrpc-go
     out: gen
     opt: [annotate_code, service_prefix=Api]
+  - local: tools/protoc-gen-connect-go
+    out: gen
 ",
         ),
     ]);
-    let (_, settings) = init(temp.path());
+    let (text, settings) = init(temp.path());
     assert_eq!(
         languages(&settings),
         BTreeMap::from([(
@@ -433,6 +435,28 @@ plugins:
             ("go".to_owned(), "paths=import".to_owned()),
             ("trevrpc-go".to_owned(), "annotate_code".to_owned()),
         ]
+    );
+    // A single generator's options and executable go under its language, and a plugin's
+    // executable in its own table.
+    assert!(text.contains(
+        "[go.go]\nopt = [\"paths=import\"]\n\n[go.trevrpc-go]\nopt = [\"annotate_code\"]\n\
+         path = \"tools/protoc-gen-trevrpc-go\"\n"
+    ));
+    assert!(text.contains(
+        "[[plugin]]\nname = \"connect-go\"\nout = \"gen\"\npath = \"tools/protoc-gen-connect-go\"\n"
+    ));
+    assert_eq!(
+        settings.generator_paths,
+        BTreeMap::from([
+            (
+                "connect-go".to_owned(),
+                PathBuf::from("/p/tools/protoc-gen-connect-go")
+            ),
+            (
+                "trevrpc-go".to_owned(),
+                PathBuf::from("/p/tools/protoc-gen-trevrpc-go")
+            ),
+        ])
     );
 }
 

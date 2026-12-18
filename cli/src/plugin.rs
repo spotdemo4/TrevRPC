@@ -741,8 +741,8 @@ fn run_protoc(
     let protoc = locator.find("protoc", "protoc").ok_or_else(|| {
         format!(
             "protoc was not found, which the {name} generator is built into; install it from \
-             https://github.com/protocolbuffers/protobuf/releases, or name it with \
-             --plugin-path protoc=PATH"
+             https://github.com/protocolbuffers/protobuf/releases, or name it with --protoc \
+             PATH or protoc in trevrpc.toml"
         )
     })?;
     let temp =

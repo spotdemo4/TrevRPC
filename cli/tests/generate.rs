@@ -2717,7 +2717,7 @@ fn trevrpc_toml_holds_the_settings_and_the_command_line_adds_to_them() {
     copy_interop_protos(&project.join("proto"));
     fs::write(
         project.join("trevrpc.toml"),
-        "inputs = [\"proto\"]\n\n[rust]\nout = \"gen/rust\"\nopt = [\"runtime_path=::rpc\"]\n",
+        "inputs = [\"proto\"]\n\n[rust]\nout = \"gen/rust\"\nruntime_path = \"::rpc\"\n",
     )
     .unwrap();
     let below = project.join("src");
@@ -2761,7 +2761,7 @@ fn a_mistake_in_trevrpc_toml_names_the_file_and_the_key() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("custom.toml: rust: unknown field `outs`"),
+        stderr.contains("custom.toml: rust: unknown key \"outs\": expected out, opt, codec,"),
         "{stderr}"
     );
 }

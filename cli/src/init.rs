@@ -58,7 +58,6 @@ struct Proposal {
     deps_why: Vec<String>,
     languages: Vec<LanguageEntry>,
     plugins: Vec<PluginEntry>,
-    generators: BTreeMap<String, GeneratorEntry>,
 }
 
 /// `[<language>]`.
@@ -68,6 +67,8 @@ struct LanguageEntry {
     out: PathBuf,
     options: Vec<String>,
     why: Vec<String>,
+    /// `[<language>.<generator>]`, by generator.
+    generators: BTreeMap<String, GeneratorEntry>,
 }
 
 /// `[[plugin]]`.
@@ -76,10 +77,11 @@ struct PluginEntry {
     name: String,
     out: PathBuf,
     options: Vec<String>,
+    path: Option<PathBuf>,
     why: Vec<String>,
 }
 
-/// `[generators.<name>]`.
+/// `[<language>.<generator>]`.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct GeneratorEntry {
     options: Vec<String>,
@@ -197,7 +199,7 @@ fn propose(tree: &Tree) -> Result<Proposal, String> {
                 }
             }
             let plugins: Vec<&buf::Plugin> = entries.iter().map(|(_, plugin)| *plugin).collect();
-            let mut entry = from_buf(language, &plugins, &mut proposal.generators)?;
+            let mut entry = from_buf(language, &plugins)?;
             managed_options(language, &buf, &inputs, &mut entry)?;
             entry
         };
@@ -278,17 +280,11 @@ fn other_plugin(plugin: &buf::Plugin, proposal: &mut Proposal) -> Result<(), Str
             plugin.name
         ));
     }
-    if let Some(path) = &plugin.path {
-        proposal
-            .generators
-            .entry(plugin.name.clone())
-            .or_default()
-            .path = Some(path.clone());
-    }
     proposal.plugins.push(PluginEntry {
         name: plugin.name.clone(),
         out: plugin.out.clone(),
         options: plugin.options.clone(),
+        path: plugin.path.clone(),
         why,
     });
     Ok(())
@@ -343,11 +339,7 @@ fn generator_of(language: &Language, name: &str) -> Option<crate::languages::Plu
 /// A language whose plugins `buf.gen.yaml` runs: in the directory of its `TrevRPC` plugin, or
 /// else of its first, with their options, each as the language's when the language gives it to
 /// the plugins that had it, and else as that generator's alone.
-fn from_buf(
-    language: &Language,
-    plugins: &[&buf::Plugin],
-    generators: &mut BTreeMap<String, GeneratorEntry>,
-) -> Result<LanguageEntry, String> {
+fn from_buf(language: &Language, plugins: &[&buf::Plugin]) -> Result<LanguageEntry, String> {
     let main = plugins
         .iter()
         .find(|plugin| generator_of(language, &plugin.name).is_some_and(|plugin| plugin.trevrpc))
@@ -403,6 +395,7 @@ fn from_buf(
     let plugins: Vec<&buf::Plugin> = kept.iter().collect();
     let plugins = plugins.as_slice();
     let (options, single) = route(language, plugins);
+    let mut generators: BTreeMap<String, GeneratorEntry> = BTreeMap::new();
     for (name, option) in single {
         let entry = generators.entry(name).or_default();
         if !entry.options.contains(&option) {
@@ -419,6 +412,7 @@ fn from_buf(
         out: main.out.clone(),
         options,
         why,
+        generators,
     })
 }
 
@@ -513,7 +507,7 @@ fn managed_go_packages(
     }
     if count > 0 {
         entry.why.push(format!(
-            "The M options give the protos without a go_package the import paths that managed \
+            "import_paths give the protos without a go_package the import paths that managed \
              mode's go_package_prefix of {} gave them.",
             path_text(&prefix.file)?
         ));
@@ -668,6 +662,7 @@ fn from_tree(
         out,
         options,
         why,
+        generators: BTreeMap::new(),
     })
 }
 
@@ -796,7 +791,37 @@ fn render(proposal: &Proposal) -> Result<String, String> {
         }
         let _ = writeln!(text, "[{}]", entry.language);
         let _ = writeln!(text, "out = {}", string(&path_text(&entry.out)?));
-        options(&mut text, &entry.options);
+        let language = LANGUAGES
+            .iter()
+            .find(|language| language.name == entry.language)
+            .ok_or("no such language")?;
+        let (keys, rest) = config::language_keys(language, &entry.options);
+        // Tables after the keys, as TOML puts their entries under them.
+        let (tables, values): (Vec<_>, Vec<_>) = keys
+            .iter()
+            .partition(|(_, value)| matches!(value, toml::Value::Table(_)));
+        for (name, value) in values {
+            let _ = writeln!(text, "{name} = {value}");
+        }
+        options(&mut text, &rest);
+        for (name, value) in tables {
+            let toml::Value::Table(table) = value else {
+                continue;
+            };
+            text.push('\n');
+            let _ = writeln!(text, "[{}.{name}]", entry.language);
+            for (entry_key, entry_value) in table {
+                let _ = writeln!(text, "{} = {entry_value}", key(entry_key));
+            }
+        }
+        for (name, generator) in &entry.generators {
+            text.push('\n');
+            let _ = writeln!(text, "[{}.{}]", entry.language, key(name));
+            options(&mut text, &generator.options);
+            if let Some(path) = &generator.path {
+                let _ = writeln!(text, "path = {}", string(&path_text(path)?));
+            }
+        }
     }
     for plugin in &proposal.plugins {
         text.push('\n');
@@ -807,12 +832,7 @@ fn render(proposal: &Proposal) -> Result<String, String> {
         let _ = writeln!(text, "name = {}", string(&plugin.name));
         let _ = writeln!(text, "out = {}", string(&path_text(&plugin.out)?));
         options(&mut text, &plugin.options);
-    }
-    for (name, generator) in &proposal.generators {
-        text.push('\n');
-        let _ = writeln!(text, "[generators.{}]", key(name));
-        options(&mut text, &generator.options);
-        if let Some(path) = &generator.path {
+        if let Some(path) = &plugin.path {
             let _ = writeln!(text, "path = {}", string(&path_text(path)?));
         }
     }

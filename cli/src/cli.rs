@@ -306,7 +306,7 @@ fn language_args(mut generate: Command) -> Command {
     generate
 }
 
-/// `--plugin`, `--plugin-opt` and `--plugin-path`.
+/// `--plugin`, `--plugin-opt`, `--plugin-path` and `--protoc`.
 fn plugin_args(generate: Command) -> Command {
     generate
         .arg(
@@ -337,9 +337,17 @@ fn plugin_args(generate: Command) -> Command {
                 .value_name("NAME=PATH")
                 .action(ArgAction::Append)
                 .help_heading("Plugins")
+                .help("The executable to run as protoc-gen-NAME, built-in generators included"),
+        )
+        .arg(
+            Arg::new("protoc")
+                .long("protoc")
+                .value_name("PATH")
+                .value_parser(value_parser!(PathBuf))
+                .help_heading("Plugins")
                 .help(
-                    "The executable to run as protoc-gen-NAME, built-in generators included; \
-                     protoc=PATH names protoc, which runs its built-in generators",
+                    "The protoc that runs protoc's built-in generators, such as Kotlin's Java \
+                     messages, rather than the one on PATH",
                 ),
         )
 }
@@ -587,6 +595,9 @@ fn settings(matches: &ArgMatches) -> Result<Settings, String> {
             .generator_paths
             .insert(name.to_owned(), PathBuf::from(path));
     }
+    if let Some(protoc) = paths("protoc").pop() {
+        settings.generator_paths.insert("protoc".to_owned(), protoc);
+    }
     Ok(settings)
 }
 
@@ -614,6 +625,16 @@ mod tests {
                 ("go".to_owned(), "a=1".to_owned()),
                 ("go".to_owned(), "b=2".to_owned())
             ]
+        );
+    }
+
+    /// `--protoc` names the protoc that runs protoc's built-in generators, as `protoc` does in
+    /// `trevrpc.toml`.
+    #[test]
+    fn protoc_names_the_protoc_of_the_builtin_generators() {
+        assert_eq!(
+            settings_of(&["--protoc", "/opt/protoc"]).generator_paths,
+            std::collections::BTreeMap::from([("protoc".to_owned(), PathBuf::from("/opt/protoc"))])
         );
     }
 

@@ -167,6 +167,126 @@ const TREVRPC_GLEAM: Plugin = trevrpc(
 /// The generators of a language, each with its options.
 pub type Plan = Vec<(Plugin, Vec<String>)>;
 
+/// A key of a language's table in `trevrpc.toml` that gives one of its options (see
+/// [`crate::config`]): each option that `trevrpc` reads or routes to particular generators, and
+/// each option of `TrevRPC`'s generators. The others go in the table's `opt`.
+#[derive(Debug, Clone, Copy)]
+pub struct Key {
+    pub name: &'static str,
+    /// The option: `<option>=<value>`, or for a [`Value::Map`], `<option><key>=<value>` for each
+    /// entry, such as Go's `M<file>=<import path>`.
+    pub option: &'static str,
+    pub value: Value,
+}
+
+/// What a [`Key`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Value {
+    Text,
+    /// A path, relative to `trevrpc.toml`.
+    Path,
+    Flag,
+    /// One of these.
+    Choice(&'static [&'static str]),
+    /// Strings, each an option of its own, in order.
+    List,
+    /// A table of strings, each entry an option of its own.
+    Map,
+}
+
+impl Key {
+    /// Whether `option`, as `--<language>-opt` gives it, is one this key gives.
+    pub fn gives(&self, option: &str) -> bool {
+        match self.value {
+            Value::Map => option.starts_with(self.option),
+            _ => key(option) == self.option,
+        }
+    }
+}
+
+const fn typed(name: &'static str, option: &'static str, value: Value) -> Key {
+    Key {
+        name,
+        option,
+        value,
+    }
+}
+
+const PATHS: Value = Value::Choice(&["source_relative", "import"]);
+const GO_KEYS: &[Key] = &[
+    typed("module", "module", Value::Text),
+    typed("paths", "paths", PATHS),
+    typed("import_paths", "M", Value::Map),
+    typed("go_package_prefix", "go_package_prefix", Value::Text),
+    typed("runtime_import", "runtime_import", Value::Text),
+    typed("file_suffix", "file_suffix", Value::Text),
+    typed("service_prefix", "service_prefix", Value::Text),
+];
+const RUST_KEYS: &[Key] = &[
+    typed("codec", "codec", Value::Choice(&["prost", "buffa"])),
+    typed("extern_paths", "extern_path=", Value::Map),
+    typed("runtime_path", "runtime_path", Value::Text),
+    typed("file_suffix", "file_suffix", Value::Text),
+    typed("package_root", "package_root", Value::Text),
+    typed("validate", "validate", Value::Flag),
+    typed("views", "views", Value::Flag),
+];
+const JS_KEYS: &[Key] = &[
+    typed("codecs", "codecs", Value::Flag),
+    typed("json_types", "json_types", Value::Flag),
+    typed("valid_types", "valid_types", Value::Text),
+    typed("erasable_syntax", "erasable_syntax", Value::Flag),
+];
+const KOTLIN_KEYS: &[Key] = &[
+    typed("java_package_prefix", "java_package_prefix", Value::Text),
+    typed("java_multiple_files", "java_multiple_files", Value::Flag),
+    typed("runtime_package", "runtime_package", Value::Text),
+    typed("file_suffix", "file_suffix", Value::Text),
+    typed("paths", "paths", PATHS),
+];
+const PYTHON_KEYS: &[Key] = &[
+    typed("no_fmt_off", "no_fmt_off", Value::Flag),
+    typed(
+        "escape_module_with_hash",
+        "escape_module_with_hash",
+        Value::Flag,
+    ),
+    typed("map_imports", "map_imports", Value::List),
+];
+const SWIFT_KEYS: &[Key] = &[
+    typed(
+        "visibility",
+        "Visibility",
+        Value::Choice(&["Internal", "Public", "Package"]),
+    ),
+    typed(
+        "proto_path_module_mappings",
+        "ProtoPathModuleMappings",
+        Value::Path,
+    ),
+    typed(
+        "file_naming",
+        "FileNaming",
+        Value::Choice(&["FullPath", "PathToUnderscores", "DropPath"]),
+    ),
+    typed("empty_files", "EmptyFiles", Value::Flag),
+];
+const ERLANG_KEYS: &[Key] = &[
+    typed(
+        "msg_format",
+        "msg_format",
+        Value::Choice(&["maps", "records"]),
+    ),
+    typed("module_prefix", "module_prefix", Value::Text),
+    typed("pb_suffix", "pb_suffix", Value::Text),
+    typed("service_suffix", "service_suffix", Value::Text),
+];
+const ELIXIR_KEYS: &[Key] = &[
+    typed("module_prefix", "module_prefix", Value::Text),
+    typed("pb_prefix", "pb_prefix", Value::Text),
+    typed("pb_suffix", "pb_suffix", Value::Text),
+];
+
 /// A language, which `--<name> DIR` generates.
 pub struct Language {
     pub name: &'static str,
@@ -185,6 +305,8 @@ pub struct Language {
     /// The file options its options set (see [`crate::fileoptions`]), which `trevrpc` takes
     /// rather than passing them to the generators.
     pub file_options: &'static [FileOption],
+    /// The keys of its table in `trevrpc.toml` that give its options.
+    pub keys: &'static [Key],
     plan: fn(&[String]) -> Result<Plan, String>,
 }
 
@@ -209,6 +331,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[GO, TREVRPC_GO],
         enabling: &[],
         file_options: &[FileOption::GoPackagePrefix],
+        keys: GO_KEYS,
         plan: |options| Ok(plan_go(options)),
     },
     Language {
@@ -223,6 +346,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[PROST, BUFFA, TREVRPC_RUST],
         enabling: &[("buffa", "codec=buffa")],
         file_options: &[],
+        keys: RUST_KEYS,
         plan: plan_rust,
     },
     Language {
@@ -237,6 +361,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[ES, TREVRPC_JS],
         enabling: &[("trevrpc-js", "codecs")],
         file_options: &[],
+        keys: JS_KEYS,
         plan: plan_js,
     },
     Language {
@@ -256,6 +381,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[JAVA, TREVRPC_KOTLIN],
         enabling: &[],
         file_options: &[FileOption::JavaPackagePrefix, FileOption::JavaMultipleFiles],
+        keys: KOTLIN_KEYS,
         plan: |options| Ok(plan_kotlin(options)),
     },
     Language {
@@ -269,6 +395,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[PY, TREVRPC_PY],
         enabling: &[],
         file_options: &[],
+        keys: PYTHON_KEYS,
         plan: |options| Ok(plan_python(options)),
     },
     Language {
@@ -283,6 +410,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[SWIFT, TREVRPC_SWIFT],
         enabling: &[],
         file_options: &[],
+        keys: SWIFT_KEYS,
         plan: |options| Ok(plan_swift(options)),
     },
     Language {
@@ -295,6 +423,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[TREVRPC_ERLANG],
         enabling: &[],
         file_options: &[],
+        keys: ERLANG_KEYS,
         plan: |options| Ok(plan_erlang(options)),
     },
     Language {
@@ -307,6 +436,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[TREVRPC_GLEAM],
         enabling: &[],
         file_options: &[],
+        keys: &[],
         plan: |options| Ok(plan_gleam(options)),
     },
     Language {
@@ -319,6 +449,7 @@ pub const LANGUAGES: [Language; 9] = [
         generators: &[TREVRPC_ELIXIR],
         enabling: &[],
         file_options: &[],
+        keys: ELIXIR_KEYS,
         plan: |options| Ok(plan_elixir(options)),
     },
 ];
@@ -727,6 +858,35 @@ mod tests {
                         "{} lists {}",
                         language.name,
                         plugin.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// The keys of a language's table are distinct from each other, from `out` and `opt`, and from
+    /// the tables of its generators, and none gives an option that another gives.
+    #[test]
+    fn keys_name_one_thing_each() {
+        for language in &LANGUAGES {
+            let mut names = vec!["out", "opt"];
+            names.extend(language.generators.iter().map(|plugin| plugin.name));
+            for key in language.keys {
+                assert!(
+                    !names.contains(&key.name),
+                    "{}: {} names two things",
+                    language.name,
+                    key.name
+                );
+                names.push(key.name);
+                let sample = format!("{}x=1", key.option);
+                for other in language.keys.iter().filter(|other| other.name != key.name) {
+                    assert!(
+                        !other.gives(&format!("{}=1", key.option)) && !other.gives(&sample),
+                        "{}: {} and {} give one option",
+                        language.name,
+                        key.name,
+                        other.name
                     );
                 }
             }

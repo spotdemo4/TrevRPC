@@ -19,23 +19,35 @@ version = "1.14.1" # optional: the TrevRPC release, see Versions
 inputs = ["proto"]
 includes = ["vendor"]
 descriptor_set_out = "gen/schema.binpb" # optional
+protoc = "bin/protoc" # optional: --protoc, for protoc's built-in generators
 
-[go]
+[go] # --go DIR and --go-opt
 out = "gen/go"
-opt = ["module=example.com/app/gen"]
+module = "example.com/app/gen" # a key of the language, see Options
+service_prefix = "Api"
+opt = ["annotate_code"] # the language's other options
+
+[go.import_paths] # a key that takes a table: M<file>=<import path>
+"vendor/foo.proto" = "example.com/foo"
+
+[go.trevrpc-go] # --plugin-opt and --plugin-path for one of the language's generators
+path = "bin/protoc-gen-trevrpc-go"
 
 [rust]
 out = "src/gen"
+codec = "buffa"
 
-[[plugin]] # --plugin NAME=DIR
+[[plugin]] # --plugin NAME=DIR, with --plugin-opt and --plugin-path
 name = "connect-go"
 out = "gen/go"
 opt = ["simple"]
-
-[generators.trevrpc-go] # --plugin-opt and --plugin-path for one generator
-opt = ["service_prefix=Api"]
-path = "bin/protoc-gen-trevrpc-go"
+path = "bin/protoc-gen-connect-go" # optional
 ```
+
+There are two kinds of tables that generate code:
+
+- **A language**, such as `[go]`, runs that language's generators: `[go]` runs protoc-gen-go and protoc-gen-trevrpc-go (see [Languages](#languages)). `trevrpc` knows them: it gives each the options it takes, picks the files each generates, installs those it doesn't find, and pins TrevRPC's to `version`. The options that `trevrpc` reads or sends to particular generators, and those of TrevRPC's generators, have keys of their own, which [Options](#options) lists and checks the values of; `opt` holds the others, and none of those. A table under it, named after one of its generators, such as `[go.trevrpc-go]` or `[go.go]` for protoc-gen-go, gives that generator alone options, after the language's, and a `path` to its executable.
+- **A plugin**, `[[plugin]]`, runs any other generator, such as protoc-gen-connect-go or protoc's built-in `cpp`, on the inputs into its `out`, with exactly its `opt`. `trevrpc` knows nothing else of it, and finds it by its `path` or as it finds the others.
 
 `trevrpc generate` reads the nearest `trevrpc.toml` in the current directory or a directory above it up to the root of its Git repository; `--config FILE` names another, and `--no-config` ignores it. The command line adds to the file: its options come after the file's, and its inputs, output directories and generator paths replace the file's. A `--plugin` naming a `[[plugin]]` of the file sends that plugin, with its options, to the command line's directory instead. Unknown keys are errors.
 
@@ -51,7 +63,7 @@ trevrpc init --print services/api
 - **Inputs.** The modules of `buf.yaml` (v1beta1, v1 or v2) or the directories of `buf.work.yaml`. Without buf, the directories of the `.proto` files from which their paths spell their packages, as buf lays them out (`proto` for `proto/acme/weather/v1/weather.proto` of package `acme.weather.v1`), or else their own directories; a directory inside another is merged into it. Those under `vendor`, `third_party` or `external` are `includes`, and copies of the files `trevrpc` carries alone are left out.
 - **Deps.** The `deps` of `buf.yaml`, but `buf.build/trevrpc/trevrpc` and `buf.build/bufbuild/protovalidate`, whose files `trevrpc` carries.
 - **Languages.** Those whose TrevRPC generators `buf.gen.yaml` runs, whose TrevRPC generators wrote code that is there (by the header each writes), or whose projects depend on the language's TrevRPC runtime, by their manifests: `go.mod`, `Cargo.toml`, `package.json`, `pyproject.toml`, `build.gradle(.kts)`, `Package.swift`, `rebar.config`, `gleam.toml` and `mix.exs`. When there are none of those, every language with a project, or with code its messages' generator wrote, is generated.
-- **Output directories and options.** A language's plugins in the `buf.gen*.yaml` files beside `buf.yaml`, or in the directory, give its `out` and options. An option goes in the language's `opt` when the language gives it to the same generators buf did, and in `[generators.<name>]` otherwise; options that `protoc-gen-prost` takes and the built-in prost doesn't are left out, with a comment. Plugins of no language become `[[plugin]]` tables, and a remote plugin runs as its local executable, such as `protoc-gen-go-grpc` for `buf.build/grpc/go`. Managed mode's `go_package_prefix`, `java_package_prefix` and `java_multiple_files` become the Go and Kotlin options of the same names (see [File options](#file-options)), with managed mode's Java defaults, `com` and `true`, unless it changes them, when every input proto they reach gets the same value, whatever paths without inputs, such as vendored protos, get. When the inputs get different values, a `go_package_prefix` becomes an `M` option for each proto without a `go_package` instead, with the import path and package name buf would give it, and a Java option is left out, with a comment. Its other file options have no counterpart, and the protos keep the options they declare, which managed mode would have replaced. Without buf, a language generates into the directory its generators already wrote code into, the one with the most files generated from the inputs, or else where its project keeps sources: `gen` beside `go.mod` or `pyproject.toml`, `src/gen` beside `Cargo.toml` or `package.json` (with `target=ts` beside a `tsconfig.json`), `src/main/java` beside a Gradle build, `Sources/<target>/gen` in a Swift package, `src/generated` and `lib/generated` in Erlang and Elixir projects, and `src` in a Gleam project. A language generates into one directory: the comments name the other projects of the language. Rust gets `codec=buffa` when an input is an editions file.
+- **Output directories and options.** A language's plugins in the `buf.gen*.yaml` files beside `buf.yaml`, or in the directory, give its `out` and options. An option goes in the language's key that gives it, or else its `opt`, when the language gives it to the same generators buf did, and in the table of its generator, `[<language>.<generator>]`, otherwise, as a local plugin's executable does; a plugin of no language gets its executable in its `[[plugin]]`; options that `protoc-gen-prost` takes and the built-in prost doesn't are left out, with a comment. Plugins of no language become `[[plugin]]` tables, and a remote plugin runs as its local executable, such as `protoc-gen-go-grpc` for `buf.build/grpc/go`. Managed mode's `go_package_prefix`, `java_package_prefix` and `java_multiple_files` become the Go and Kotlin options of the same names (see [File options](#file-options)), with managed mode's Java defaults, `com` and `true`, unless it changes them, when every input proto they reach gets the same value, whatever paths without inputs, such as vendored protos, get. When the inputs get different values, a `go_package_prefix` becomes an entry of `import_paths` for each proto without a `go_package` instead, with the import path and package name buf would give it, and a Java option is left out, with a comment. Its other file options have no counterpart, and the protos keep the options they declare, which managed mode would have replaced. Without buf, a language generates into the directory its generators already wrote code into, the one with the most files generated from the inputs, or else where its project keeps sources: `gen` beside `go.mod` or `pyproject.toml`, `src/gen` beside `Cargo.toml` or `package.json` (with `target=ts` beside a `tsconfig.json`), `src/main/java` beside a Gradle build, `Sources/<target>/gen` in a Swift package, `src/generated` and `lib/generated` in Erlang and Elixir projects, and `src` in a Gleam project. A language generates into one directory: the comments name the other projects of the language. Rust gets `codec = "buffa"` when an input is an editions file.
 - **Version.** The release the runtimes are locked at, when they agree; with none locked yet, the version of the built-in Rust generator; and none when they disagree, with a comment listing them.
 
 ## Watching
@@ -181,46 +193,83 @@ The files each language generates are the ones buf's `include_imports` would nee
 
 ### Options
 
-`--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it:
+`--<language>-opt KEY[=VALUE]` passes an option to the language's generators; it can be repeated or take a comma-separated list. Most generators refuse options they don't know, so each option goes only to the generators that take it. In `trevrpc.toml`, each of the options below is a key of the language's table, which takes the value shown and gives the option, and `opt` holds the others, which go to the generator that takes the rest:
 
-| Language | Both generators                                        | The TrevRPC generator only                            | The messages generator only                    |
-| -------- | ------------------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------- |
-| Go       | `paths`, `module`, `M<file>`                           | `runtime_import`, `file_suffix`, `service_prefix`     | the others                                     |
-| Rust     | `extern_path`                                          | the others (`codec` also picks the messages' library) |                                                |
-| JS       | the others (they must match)                           |                                                       | `json_types`, `valid_types`, `erasable_syntax` |
-| Kotlin   |                                                        | `runtime_package`, `file_suffix`, `paths`             | the others, such as `lite`                     |
-| Python   | `no_fmt_off`, `escape_module_with_hash`, `map_imports` |                                                       | the others, such as `init_files`               |
-| Swift    | `Visibility`, `ProtoPathModuleMappings`, `FileNaming`  | `EmptyFiles`                                          | the others                                     |
+| Language | Key                          | Value                                               | Option                           | Goes to                                       |
+| -------- | ---------------------------- | --------------------------------------------------- | -------------------------------- | --------------------------------------------- |
+| Go       | `module`                     | string                                              | `module`                         | both generators                               |
+| Go       | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                          | both generators                               |
+| Go       | `import_paths`               | table of proto file to Go import path               | `M<file>`                        | both generators                               |
+| Go       | `go_package_prefix`          | string                                              |                                  | `trevrpc` (see [File options](#file-options)) |
+| Go       | `runtime_import`             | string                                              | `runtime_import`                 | protoc-gen-trevrpc-go                         |
+| Go       | `file_suffix`                | string                                              | `file_suffix`                    | protoc-gen-trevrpc-go                         |
+| Go       | `service_prefix`             | string                                              | `service_prefix`                 | protoc-gen-trevrpc-go                         |
+| Go       | `opt`                        |                                                     | the others                       | protoc-gen-go                                 |
+| Rust     | `codec`                      | `"prost"` or `"buffa"`                              | `codec`                          | the services, and picks the messages' library |
+| Rust     | `extern_paths`               | table of protobuf package to Rust path              | `extern_path=<pkg>=<path>`       | both generators                               |
+| Rust     | `runtime_path`               | string                                              | `runtime_path`                   | the services                                  |
+| Rust     | `file_suffix`                | string                                              | `file_suffix`                    | the services                                  |
+| Rust     | `package_root`               | string                                              | `package_root`                   | the services                                  |
+| Rust     | `validate`                   | boolean                                             | `validate`                       | the services                                  |
+| Rust     | `views`                      | boolean                                             | `views`                          | the services                                  |
+| Rust     | `opt`                        |                                                     | the others                       | the services                                  |
+| JS       | `codecs`                     | boolean                                             |                                  | `trevrpc`: also runs protoc-gen-trevrpc-js    |
+| JS       | `json_types`                 | boolean                                             | `json_types`                     | protoc-gen-es                                 |
+| JS       | `valid_types`                | string                                              | `valid_types`                    | protoc-gen-es                                 |
+| JS       | `erasable_syntax`            | boolean                                             | `erasable_syntax`                | protoc-gen-es                                 |
+| JS       | `opt`                        |                                                     | the others, such as `target`     | both generators, which must agree             |
+| Kotlin   | `java_package_prefix`        | string                                              |                                  | `trevrpc` (see [File options](#file-options)) |
+| Kotlin   | `java_multiple_files`        | boolean                                             |                                  | `trevrpc` (see [File options](#file-options)) |
+| Kotlin   | `runtime_package`            | string                                              | `runtime_package`                | protoc-gen-trevrpc-kotlin                     |
+| Kotlin   | `file_suffix`                | string                                              | `file_suffix`                    | protoc-gen-trevrpc-kotlin                     |
+| Kotlin   | `paths`                      | `"source_relative"` or `"import"`                   | `paths`                          | protoc-gen-trevrpc-kotlin                     |
+| Kotlin   | `opt`                        |                                                     | the others, such as `lite`       | protoc's Java generator                       |
+| Python   | `no_fmt_off`                 | boolean                                             | `no_fmt_off`                     | both generators                               |
+| Python   | `escape_module_with_hash`    | boolean                                             | `escape_module_with_hash`        | both generators                               |
+| Python   | `map_imports`                | strings, `<glob>:<module>`, the first match wins    | `map_imports`                    | both generators                               |
+| Python   | `opt`                        |                                                     | the others, such as `init_files` | protoc-gen-py                                 |
+| Swift    | `visibility`                 | `"Internal"`, `"Public"` or `"Package"`             | `Visibility`                     | both generators                               |
+| Swift    | `proto_path_module_mappings` | path                                                | `ProtoPathModuleMappings`        | both generators                               |
+| Swift    | `file_naming`                | `"FullPath"`, `"PathToUnderscores"` or `"DropPath"` | `FileNaming`                     | both generators                               |
+| Swift    | `empty_files`                | boolean                                             | `EmptyFiles`                     | protoc-gen-trevrpc-swift                      |
+| Swift    | `opt`                        |                                                     | the others                       | protoc-gen-swift                              |
+| Erlang   | `msg_format`                 | `"maps"` or `"records"`                             | `msg_format`                     | protoc-gen-trevrpc-erlang                     |
+| Erlang   | `module_prefix`              | string                                              | `module_prefix`                  | protoc-gen-trevrpc-erlang                     |
+| Erlang   | `pb_suffix`                  | string                                              | `pb_suffix`                      | protoc-gen-trevrpc-erlang                     |
+| Erlang   | `service_suffix`             | string                                              | `service_suffix`                 | protoc-gen-trevrpc-erlang                     |
+| Elixir   | `module_prefix`              | string                                              | `module_prefix`                  | protoc-gen-trevrpc-elixir                     |
+| Elixir   | `pb_prefix`                  | string                                              | `pb_prefix`                      | protoc-gen-trevrpc-elixir                     |
+| Elixir   | `pb_suffix`                  | string                                              | `pb_suffix`                      | protoc-gen-trevrpc-elixir                     |
 
-Without `paths` or `module`, both Go generators get `paths=source_relative`, protoc-gen-trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports, and `protoc-gen-trevrpc-py` takes no others. `--js-opt codecs` also runs `protoc-gen-trevrpc-js`, the message codecs, which gets every JavaScript option but protoc-gen-es's own: `json_types`, `valid_types` and `erasable_syntax`. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports, and `FileNaming`, so that each client lands beside its messages; `EmptyFiles=true` gives a proto without services a client file too, with no code, for build systems that name their outputs before they run. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`.
+An option of `opt` that a key gives, such as `opt = ["paths=import"]`, is an error, as is a value of the wrong type, one that isn't among those listed, or one with a comma, which separates options. A path is relative to `trevrpc.toml`. A table key, such as `import_paths`, is written as its own table, `[go.import_paths]`, or inline. Without `paths` or `module`, both Go generators get `paths=source_relative`, protoc-gen-trevrpc-go's default, so the messages and services land beside their protos rather than protoc-gen-go's default, under their import paths. Both Python generators build on protobuf-py's plugin framework, whose options they share: `escape_module_with_hash` and `map_imports` name the messages' modules, which the client imports. `codecs` also runs `protoc-gen-trevrpc-js`, the message codecs. Both Swift generators take `ProtoPathModuleMappings`, which names the modules of the messages the client imports, and `FileNaming`, so that each client lands beside its messages; `empty_files` gives a proto without services a client file too, with no code, for build systems that name their outputs before they run. `--plugin-opt NAME:KEY[=VALUE]` passes an option to the generator `NAME` alone, such as `--plugin-opt go:annotate_code`, which `[go.go] opt = ["annotate_code"]` is in `trevrpc.toml`.
 
 ### File options
 
 Some options of Go and Kotlin are `trevrpc`'s own: rather than passing them to the generators, it gives the protos that don't declare a file option that option, in the requests of every generator of the language, as buf's managed mode does. Unlike managed mode, an option a proto declares always wins, so a dep that declares its packages keeps them, and the well-known types are left alone. Deps get them too, which matters most for Kotlin, whose Java messages are generated for every import. `--descriptor-set-out` writes the protos as they are.
 
-| Language | Option                              | A proto without the file option gets                                                                                                                                                                             |
-| -------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Go       | `go_package_prefix=PREFIX`          | `go_package = "PREFIX/<its directory>;<name>"`, where the name is the proto package's last part, or its last two joined when the last is a version (`weatherv1` for `acme.weather.v1`), as managed mode names it |
-| Kotlin   | `java_package_prefix=PREFIX`        | `java_package = "PREFIX.<its package>"`, or `PREFIX` without a package                                                                                                                                           |
-| Kotlin   | `java_multiple_files[=true\|false]` | `java_multiple_files`, but in edition 2024, which has no such option                                                                                                                                             |
+| Language | Option                           | A proto without the file option gets                                                                                                                                                                             |
+| -------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Go       | `go_package_prefix = "PREFIX"`   | `go_package = "PREFIX/<its directory>;<name>"`, where the name is the proto package's last part, or its last two joined when the last is a version (`weatherv1` for `acme.weather.v1`), as managed mode names it |
+| Kotlin   | `java_package_prefix = "PREFIX"` | `java_package = "PREFIX.<its package>"`, or `PREFIX` without a package                                                                                                                                           |
+| Kotlin   | `java_multiple_files = true`     | `java_multiple_files`, but in edition 2024, which has no such option                                                                                                                                             |
 
 ```toml
 [go]
 out = "gen/go"
-opt = ["go_package_prefix=example.com/app/gen/go"]
+go_package_prefix = "example.com/app/gen/go"
 ```
 
-`M<file>` options still win over a `go_package`, whichever gave it.
+On the command line they are options of the language, such as `--go-opt go_package_prefix=example.com/app/gen/go`. `import_paths` (`M<file>`) still win over a `go_package`, whichever gave it.
 
 ### Other generators
 
-`--plugin NAME=DIR` also runs `protoc-gen-NAME` on the given files into `DIR` (repeat it for each generator: its value is one `NAME=DIR`, commas and all), or protoc's built-in generator `NAME` (such as `cpp` or `python`) when there is no such executable. protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`; they read the compiled descriptors, not the `.proto` files.
+`--plugin NAME=DIR` also runs `protoc-gen-NAME` on the given files into `DIR` (repeat it for each generator: its value is one `NAME=DIR`, commas and all), or protoc's built-in generator `NAME` (such as `cpp` or `python`) when there is no such executable. protoc's built-in generators, which Kotlin's messages also come from, need protoc on `PATH`, or `--protoc PATH`; they read the compiled descriptors, not the `.proto` files.
 
 ### Finding generators
 
 The Rust generators are built in. Others are found in this order:
 
-1. `--plugin-path NAME=PATH`, which also replaces a built-in generator, and `--plugin-path protoc=PATH` for protoc;
+1. `--plugin-path NAME=PATH`, or `path` in its `[<language>.<generator>]` or `[[plugin]]` table, which also replaces a built-in generator, and `--protoc PATH` (`protoc` in `trevrpc.toml`) for protoc;
 2. for `protoc-gen-trevrpc-gleam`, the `protoc_gen_trevrpc_gleam` dependency (or dev dependency) of the Gleam project the files are generated into (the nearest `gleam.toml` in the output directory or above it, or else in the current directory or above it), which runs as `gleam run -m protoc_gen_trevrpc_gleam/run` in that project and writes its response to a file, as `gleam run` prints what rebar3 says while it builds the generator's dependencies;
 3. a tool that the `go.mod` of the module the files are generated into pins (the nearest `go.mod` in the output directory or above it, or else in the current directory or above it), which runs with `go tool` in that module, so Go projects pin `protoc-gen-go` and `protoc-gen-trevrpc-go` with `go get -tool` as they pin their other tools;
 4. `node_modules/.bin` and `.venv/bin` in the current directory or a directory above it up to the root of its Git repository, where npm and uv install them. Outside a repository only the current directory's are searched: a directory above it, such as `/tmp`, may be anyone's;
