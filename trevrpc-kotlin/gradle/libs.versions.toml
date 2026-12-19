@@ -11,7 +11,7 @@ kotlin = "2.5.0"
 # Oldest Kotlin that can compile against the published libraries: their language and API
 # version and their kotlin-stdlib dependency. The README version badge reads it.
 minimum-kotlin = "2.3.0"
-protobuf = "4.37.0"
+protobuf = "4.37.1"
 protovalidate = "1.4.0"
 # The runtime and the protoc plugin of one release, whose compiled rules' format is that release's own.
 protovalidate-javalite = "0.1.6"
