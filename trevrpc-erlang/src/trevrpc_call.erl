@@ -340,6 +340,10 @@ Sends a response message of a server-streaming or bidirectional
 call, after the headers if they are waiting. With a codec, `Response` is
 encoded with it first, and one it cannot encode returns an `internal`
 status without sending anything; without one, it is the message's bytes.
+Over native QUIC, a message may be queued without waiting for the
+connection, up to 4 KiB and 50 ms at a time, so that a client that stopped
+reading, or a connection that ended, is reported by the next send that
+waits, at the latest by the one that ends the call.
 """.
 -spec send(call(), term()) -> ok | {error, trevrpc_status:status()}.
 send(Call, Response) ->

@@ -761,7 +761,11 @@ means the call ended, with `Status` (which is OK when the server
 finished it successfully); its responses can still be read. A request
 the codec cannot encode abandons the call with an `internal` status.
 `{invalid, Status}` means the channel's validator rejected the request
-(see `m:trevrpc_validator`): it was not sent, and the call goes on.
+(see `m:trevrpc_validator`): it was not sent, and the call goes on. Over
+native QUIC, a request may be queued without waiting for the connection,
+up to 4 KiB and 50 ms at a time, so that a server that stopped reading, or
+a connection that ended, is reported by the next send that waits, at the
+latest by `close_send/1`.
 """.
 -spec send(call(), term()) ->
     ok | {invalid, trevrpc_status:status()} | {error, trevrpc_status:status()}.

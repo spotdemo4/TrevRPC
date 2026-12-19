@@ -88,7 +88,8 @@ before the reader waits.
     timeout/1,
     event/2,
     hand_over/1,
-    writer/1
+    writer/1,
+    set_async_window/2
 ]).
 
 -export_type([stream/0, deadline/0, read_error/0]).
@@ -105,6 +106,21 @@ before the reader waits.
     | {reset, early_data_rejected}
     | closed
     | timeout.
+
+%% A QUIC write that does not end the stream is queued without waiting for
+%% the connection while the writes since the last that waited came to at
+%% most this many bytes and that was less than ?ASYNC_MS ago. The write
+%% that waits is the one that learns whether the stream is still open and
+%% whether the connection's send queue has room, so a writer is never more
+%% than ?ASYNC_BYTES ahead of the connection's process, and a stream that
+%% writes slowly learns at every write. Waiting for a reply costs the
+%% connection's process one message to each writer, and a small message
+%% costs it little more than that to send: over one QUIC connection, a
+%% server that streams 64-byte messages sends about 3 times as many of
+%% them in a second with one handler, and a fourth more with 64, than it
+%% did when every write waited.
+-define(ASYNC_BYTES, 4096).
+-define(ASYNC_MS, 50).
 
 -record(stream, {
     transport :: trevrpc_transport:t(),
@@ -134,7 +150,14 @@ before the reader waits.
     %% headers of a client's response).
     uni :: trevrpc_message_stream_reader:reader() | undefined,
     uni_credit :: trevrpc_datagram_flows:credit() | undefined,
-    uni_held = false :: boolean()
+    uni_held = false :: boolean(),
+    %% The bytes written to a QUIC connection without waiting for it since
+    %% the last write that waited, and when that was, in milliseconds (none
+    %% before the first).
+    unsynced = 0 :: non_neg_integer(),
+    synced_at :: integer() | undefined,
+    %% ?ASYNC_MS, which tests change with set_async_window/2.
+    async_ms = ?ASYNC_MS :: non_neg_integer()
 }).
 
 -opaque stream() :: #stream{}.
@@ -600,7 +623,10 @@ flush_credit(#stream{transport = Transport, id = Id, unconsumed = Unconsumed} = 
 -doc """
 Writes `Data` to the stream, finishing it with `Fin`. When the
 connection's send queue is full, or over HTTP/2 the peer's window, waits
-until `Deadline` for it to drain.
+until `Deadline` for it to drain. Over QUIC, a write that does not finish the
+stream may be queued without waiting for the connection, which a later write
+then tells that the stream or the connection was gone, as the finishing write
+does.
 """.
 -spec send(stream(), iodata(), boolean(), deadline()) ->
     {ok, stream()} | {error, timeout | stopped | closed | term(), stream()}.
@@ -612,13 +638,43 @@ Writes `Data` as `send/4` does, for a process other than the
 stream's reader, which gets none of its events: a wait for the send
 queue also ends, with `abandoned`, when `Monitor`, a monitor that
 process holds, goes down. Wake-ups the router sends after the wait ended
-are left in the mailbox, for the writer to drop.
+are left in the mailbox, for the writer to drop. Such a process always waits
+for the connection: the stream's reader may write after it, and the two are
+only in order if the first write has reached the connection.
 """.
 -spec send(stream(), iodata(), boolean(), deadline(), reference() | undefined) ->
     {ok, stream()} | {error, timeout | stopped | closed | abandoned | term(), stream()}.
 send(#stream{stopped = true} = Stream, _Data, _Fin, _Deadline, _Monitor) ->
     {error, stopped, Stream};
-send(#stream{transport = Transport, id = Id} = Stream, Data, Fin, Deadline, Monitor) ->
+send(#stream{transport = {quic, _}} = Stream, Data, false, Deadline, undefined) ->
+    Now = erlang:monotonic_time(millisecond),
+    case window_open(Stream, iolist_size(Data), Now) of
+        true ->
+            #stream{transport = Transport, id = Id, unsynced = Unsynced} = Stream,
+            _ = trevrpc_transport:send_data_async(Transport, Id, Data, false),
+            {ok, Stream#stream{unsynced = Unsynced + iolist_size(Data)}};
+        false ->
+            send_sync(
+                Stream#stream{unsynced = 0, synced_at = Now}, Data, false, Deadline, undefined
+            )
+    end;
+send(Stream, Data, Fin, Deadline, Monitor) ->
+    send_sync(Stream, Data, Fin, Deadline, Monitor).
+
+%% Whether a write of Size bytes at Now can go without waiting (see
+%% ?ASYNC_BYTES).
+window_open(#stream{unsynced = Unsynced, synced_at = At, async_ms = Ms}, Size, Now) ->
+    is_integer(At) andalso Unsynced + Size =< ?ASYNC_BYTES andalso Now - At < Ms.
+
+%% Sets how long after a write that waited the writes that follow may go
+%% without waiting, ?ASYNC_MS by default, so that tests do not depend on how
+%% fast the machine runs them.
+-doc false.
+-spec set_async_window(stream(), non_neg_integer()) -> stream().
+set_async_window(Stream, Ms) ->
+    Stream#stream{async_ms = Ms}.
+
+send_sync(#stream{transport = Transport, id = Id} = Stream, Data, Fin, Deadline, Monitor) ->
     case trevrpc_transport:send_data(Transport, Id, Data, Fin, timeout(Deadline)) of
         ok -> {ok, Stream};
         {error, send_queue_full} -> wait_send_ready(Stream, Data, Fin, Deadline, Monitor);
@@ -631,7 +687,7 @@ wait_send_ready(
 ) ->
     receive
         {quic_h3, H3, {send_ready, Id}} ->
-            send(Stream, Data, Fin, Deadline, Monitor);
+            send_sync(Stream, Data, Fin, Deadline, Monitor);
         {trevrpc_stream, Ref, closed} ->
             {error, closed, Stream#stream{error = closed}};
         {trevrpc_stream, Ref, {stop_sending, _}} ->
@@ -645,7 +701,7 @@ wait_send_ready(#stream{ref = Ref, router = Router} = Stream, Data, Fin, Deadlin
     Router ! {trevrpc_send_ready, self(), Ref},
     receive
         {trevrpc_stream, Ref, send_ready} ->
-            send(Stream, Data, Fin, Deadline, Monitor);
+            send_sync(Stream, Data, Fin, Deadline, Monitor);
         {trevrpc_stream, Ref, closed} ->
             {error, closed, Stream#stream{error = closed}};
         {trevrpc_stream, Ref, {stop_sending, _}} ->

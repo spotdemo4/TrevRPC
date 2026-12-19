@@ -168,7 +168,8 @@ one.
 -spec send_data(t(), non_neg_integer(), iodata(), boolean(), timeout()) ->
     ok | {error, term()}.
 send_data({quic, Conn}, Id, Data, Fin, _Timeout) ->
-    ?SAFE(quic:send_data(Conn, Id, Data, Fin));
+    %% The connection's process would flatten it.
+    ?SAFE(quic:send_data(Conn, Id, iolist_to_binary(Data), Fin));
 send_data({qmux, Session, Queue}, Id, Data, Fin, _Timeout) ->
     qmux:send_data(Session, Queue, Id, Data, Fin);
 send_data({h3, H3, _Quic}, Id, Data, Fin, _Timeout) ->
@@ -190,7 +191,7 @@ again then.
 -spec send_data_async(t(), non_neg_integer(), iodata(), boolean()) ->
     ok | {error, send_queue_full}.
 send_data_async({quic, Conn}, Id, Data, Fin) ->
-    _ = ?SAFE(quic:send_data_async(Conn, Id, Data, Fin)),
+    _ = ?SAFE(quic:send_data_async(Conn, Id, iolist_to_binary(Data), Fin)),
     ok;
 send_data_async({qmux, Session, Queue}, Id, Data, Fin) ->
     qmux:send_data_async(Session, Queue, Id, Data, Fin);

@@ -24,7 +24,7 @@ qmux = { path = "qmux" }
 # (trev.zip/forks/*, whose READMEs list what each fixes beyond upstream). Their
 # OTP applications and modules keep the upstream names (quic, h2, webtransport),
 # so only the Hex package names differ.
-trevrpc_quic = ">= 3.4.3 and < 3.5.0"
+trevrpc_quic = ">= 3.4.4 and < 3.5.0"
 trevrpc_h2 = ">= 0.20.0 and < 0.21.0"
 erlang_h1 = ">= 0.11.0 and < 0.16.0"
 erlang_ws = ">= 0.5.0 and < 0.8.0"
